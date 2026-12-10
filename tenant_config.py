@@ -79,7 +79,7 @@ def check_id(tenant_id):
 
 def normalize_number(raw):
     n = re.sub(r"[\s().-]", "", str(raw))
-    if not E164_RE.match(n):
+    if not to_e164(n):
         raise ValueError(f"phone number must be in +E.164 form, got {raw!r}")
     return n
 
