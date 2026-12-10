@@ -36,6 +36,26 @@ DEFAULTS = {
 }
 
 
+def to_e164(raw):
+    s = re.sub(r"[\s().\-]", "", str(raw or ""))
+
+    if s.startswith("+"):
+        out = s
+    elif s.startswith("00"):
+        out = "+" + s[2:]
+    elif s.isdigit() and len(s) == 10 and s[0] != "0":
+        out = "+91" + s
+    elif s.isdigit() and len(s) == 11 and s[0] == "0":
+        out = "+91" + s[1:]
+    elif s.isdigit() and len(s) == 12 and s.startswith("91"):
+        out = "+" + s
+    else:
+        raise ValueError(f"cannot read {raw!r} as a phone number")
+
+    if not E164_RE.match(out):
+        raise ValueError(f"not a valid E.164 number: {raw!r}")
+    return out
+
 def _merge(base, over):
     out = copy.deepcopy(base)
     for k, v in over.items():
