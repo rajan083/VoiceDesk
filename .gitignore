@@ -5,6 +5,7 @@ cache/
 *.log
 *.wav
 *.db
+*.jsonl
 
 models/
 kb/*

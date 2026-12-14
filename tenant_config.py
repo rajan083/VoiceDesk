@@ -37,8 +37,8 @@ DEFAULTS = {
 
 
 def to_e164(raw):
+    '''This functions helps in getting the called with and making the number pass the E164 formatting.'''
     s = re.sub(r"[\s().\-]", "", str(raw or ""))
-
     if s.startswith("+"):
         out = s
     elif s.startswith("00"):
@@ -52,9 +52,13 @@ def to_e164(raw):
     else:
         raise ValueError(f"cannot read {raw!r} as a phone number")
 
+    if out.startswith("+91") and len(out) != 13:
+        raise ValueError(f"The number should be of 10 digits")
+    
     if not E164_RE.match(out):
         raise ValueError(f"not a valid E.164 number: {raw!r}")
     return out
+
 
 def _merge(base, over):
     out = copy.deepcopy(base)

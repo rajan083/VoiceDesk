@@ -5,12 +5,16 @@ It answers questions from a business's own manual (RAG), books appointments, tak
 owner to call a caller back, alerts the owner on Telegram, and keeps a log and summary of every call. Each
 business is a separate **tenant** with its own phone number, settings, knowledge base and bookings.
 
-> **Status: working terminal prototype.** The knowledge pipeline, the multi-tenant setup, the agent with its
-> tools, speech in and out (on audio files), owner alerts and call logs are in place. A real customer message,
-> a real call transfer, live microphone streaming, telephony, a web chat server and a portal are not built.
+> **Status: working terminal prototype, with a CRM sync layer that runs against a stub backend.** The knowledge
+> pipeline, the multi-tenant setup, the agent with its tools (including booking and cancelling), speech in and
+> out (on audio files), owner alerts, call logs and a durable queue that mirrors bookings and cancellations to a
+> CRM are in place. The real CRM backend, a real customer message, a real call transfer, live microphone
+> streaming, telephony, a web chat server and a portal are not built.
 > Each section is marked `[built]`, `[partial]` or `[planned]`. Update the markers as the project changes, and
 > don't describe a planned part as working.
-> Checked against commit `0b3b20a` (2026-11-23). The repo has no automated tests.
+> Last updated 2026-12-14 from the working tree (no commit hash recorded). Run the tests with
+> `python test_crm.py`; it prints `all passed`. They cover the CRM queue, the worker, the booking name check and
+> cancelling. The knowledge pipeline, retrieval and model fallback still have no automated tests.
 
 ## Status
 
@@ -23,20 +27,27 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Agent with tools (`agent.py`, `session.py`) | [built] | Gemini chat with function calling |
 | Typed and spoken turns share one `Session` | [built] | Same tools, conversation and call log for both |
 | Appointments and notes (`bookings.py`) | [built] | Booking tools only when a tenant has a `scheduling` block |
+| Cancel a booking (`bookings.cancel`, `cancel_booking` tool) | [built] | Needs the confirmation code and the caller's number to match, future bookings only, 3 failed tries per call. The slot is freed |
+| Booking needs a real caller name (`_real_name` in `session.py`) | [built] | Refuses placeholders such as "not provided" with `name_required`, before a slot is taken |
 | Address capture | [built] | Asked unless the tenant sets `scheduling.ask_address` to false |
 | Callback number required before saving | [built] | `require_phone` (default on) makes the tools refuse with `phone_required` |
-| Caller number from the command line | [built] | Second argument to `agent.py` simulates caller ID; real caller ID needs telephony |
+| Caller number from the command line | [built] | Second argument to `agent.py` simulates caller ID; real caller ID needs telephony. Numbers are normalized to +E.164 (`tenant_config.to_e164`); a bare 10-digit number gets `+91` |
 | Lead capture (`save_lead`) | [built] | Saved as a note starting `LEAD:`, with an owner alert |
 | Transfer to owner (`transfer_to_owner`) | [partial] | Sends the owner a "call this caller" alert. No call is transferred (see Known issues) |
 | Owner alerts (`notify.py`) | [built] | Channels: `outbox` (a local file) and `telegram` |
 | Owner onboarding by one-time Telegram link | [built] | Part of `tenant_config.py`, runs when a tenant is created |
 | Model fallback | [built] | `FALLBACK_MODELS` for the chat and the call summary and speech to text|
 | Call log and summary (`calllog.py`), report (`report.py`) | [built] | One log per call, summary at exit. `report.py` needs a `scheduling` block |
-| Speech in/out (`stt.py`, `tts.py`) | [partial] | Works on `.wav` files, one request at a time, not streaming.
-| Customer confirmation message | [partial] | Code exists, but it only writes to `outbox.jsonl`. Nothing reaches the customer |
+| Speech in/out (`stt.py`, `tts.py`) | [partial] | Works on `.wav` files, one request at a time, not streaming |
+| Customer confirmation message | [partial] | Code exists, but it only writes to `outbox.jsonl`. Nothing reaches the customer. `confirmation_sent` is now true only when a channel reports `delivered`, so the agent no longer claims a message was sent |
+| CRM sync (`crm/`) | [built] | Bookings and cancellations go into a `crm_outbox` queue and a worker pushes them to a backend with retries. Only the stub backend exists |
+| Real CRM backend | [planned] | Waiting for database access and a sample record of each type; the target system is not decided |
+| Reconciliation between `bookings` and the CRM | [planned] | Needed because a failure between the two writes leaves them out of step |
+| Read-back before booking enforced by the server | [planned] | Today the prompt asks for it, and the model sometimes skips it |
 | Review gate (`verified: true`) | [partial] | Implemented, but `agent.py` ingests with `only_verified=False` |
 | Retrieval tuning and evaluation set | [planned] | `min_score` is a per-tenant setting, not yet measured |
-| Automated tests, injection test suite | [planned] | |
+| Automated tests (`test_crm.py`) | [partial] | Cover the CRM queue, worker, name check and cancelling. Nothing yet for retrieval, model fallback or Telegram |
+| Injection test suite | [planned] | |
 | Live microphone, streaming, barge-in | [planned] | |
 | Web chat server and telephony | [planned] | |
 | Portal and API | [planned] | |
@@ -55,12 +66,20 @@ ONLINE: one conversation (one run of agent.py)
    -> stt.py (if audio) -> tenant resolved by the server (id / dialed number / business name)
    -> Session: retrieve chunks for the question -> Gemini chat + tools -> reply
          tools:  save_note, save_lead, transfer_to_owner      (always)
-                 check_availability, book_appointment         (only if the tenant has a scheduling block)
+                 check_availability, book_appointment,        (only if the tenant has a scheduling block)
+                 cancel_booking
    -> notify.py: Telegram or outbox alert to the owner (booking, note, lead, call-me request)
                  confirmation to the customer: written to outbox.jsonl only
+   -> crm: a booking or a cancellation is added to the crm_outbox table in voicedesk.db
    -> tts.py (if audio) -> reply.wav
  on exit -> calls/<tenant>/ log + summary -> report.py
+         -> crm.flush(): the worker pushes queued jobs to the CRM backend
+            (retry with backoff, then dead; a CRM outage never blocks a call)
 ```
+
+The booking in `voicedesk.db` is the source of truth for slots. The CRM is a mirror that is written to later.
+Each job has an idempotency key built from server values (`booking:<tenant>:<UTC slot>:<code>` and
+`cancel:<tenant>:<UTC slot>:<code>`), so a retry can't create a second record.
 
 ## Project structure
 
@@ -68,7 +87,15 @@ ONLINE: one conversation (one run of agent.py)
 VoiceDesk/
   agent.py              entry point: resolves the tenant, indexes pages, chat loop, .wav input
   session.py            one Session per call: prompt, tools, retrieval, model fallback, call log, summary
-  bookings.py           availability, bookings and notes in SQLite (voicedesk.db)
+  bookings.py           availability, bookings, cancelling and notes in SQLite (voicedesk.db)
+  crm/                  CRM sync: queue, worker and backends (see "CRM sync")
+    __init__.py           public functions: enqueue_booking, enqueue_cancel, flush
+    base.py               RetryableError and PermanentError
+    outbox.py             the crm_outbox table and add(); database path from VOICEDESK_DB
+    producer.py           enqueue_booking and enqueue_cancel; never raise into a call
+    worker.py             process_one: retry with backoff, dead after 3 tries
+    stub.py               StubBackend: writes crm_stub.jsonl instead of calling a CRM
+  test_crm.py           automated tests, run with python test_crm.py
   notify.py             alerts for bookings, notes, leads and call-me requests (outbox, Telegram)
   calllog.py            per-call JSONL log and the call summary
   report.py             bookings, notes and call summaries for one tenant
@@ -85,7 +112,9 @@ VoiceDesk/
   vector_store/         ChromaDB data and ingest manifests   (data, not committed)
   calls/<id>/           call logs and summaries              (data, not committed)
   models/               local copy of the embedding model    (not committed)
-  voicedesk.db          bookings and notes, created in the folder you run from (not committed)
+  voicedesk.db          bookings, notes and the crm_outbox queue, created in the folder you run from (not committed)
+  crm_stub.jsonl        what the stub backend "sent" to the CRM (not committed)
+  test_crm.db, test_crm_stub.jsonl, test_cancel.db   created and removed by the tests (not committed)
   voicedesk.log         application log (not committed)
   outbox.jsonl          messages "sent" through the outbox channel (created where you run; see Known issues)
 ```
@@ -183,6 +212,30 @@ python report.py <tenant> --call <id>      # one call's transcript, with its too
 `report.py` only works for a tenant that has a `scheduling` block. To summarize an old call by hand, run
 `python calllog.py calls/<tenant>/<id>.jsonl`.
 
+**6. Run the tests**
+
+```powershell
+python test_crm.py
+```
+
+It prints `all passed` and uses its own throwaway files (`test_crm.db`, `test_crm_stub.jsonl`, `test_cancel.db`),
+never `voicedesk.db`.
+
+**7. Try the CRM sync**
+
+```powershell
+$env:VOICEDESK_DB = "test.db"                  # keep the queue out of the real database (see Known issues, item 17)
+python agent.py "Plumbing Agency" 6283060669   # book a slot, then type quit
+python -c "import sqlite3; print(sqlite3.connect('test.db').execute('select kind, status, idem_key from crm_outbox').fetchall())"
+Get-Content crm_stub.jsonl                      # what the stub backend received
+Remove-Item Env:VOICEDESK_DB
+```
+
+A successful booking leaves a `booking` row, `done` after the call ends, and a contact line and an appointment line
+in `crm_stub.jsonl`. Cancelling it in a later call adds a `cancel` row and a `cancel_appointment` line. A job that
+fails is retried after 15 s, then 30 s, and is marked `dead` on the third failure. A permanent error is marked `dead`
+at once. The `last_error` column holds the reason.
+
 ## Tenant configuration
 
 `tenants/<id>/config.json` is merged over these defaults:
@@ -221,7 +274,9 @@ A tenant that takes bookings and sends alerts also has:
 - Phone numbers must be in +E.164 form, and one number can belong to only one tenant.
 - `require_phone` is read with a default of `true`. When it is on, `book_appointment`, `save_note`, `save_lead`
   and a call-me request refuse to run without a number, and `notify.py` refuses to send a booking alert without
-  one. A number given by the caller must have 7 to 15 digits.
+  one. A number given by the caller is read by `to_e164`: spaces, dots, dashes and brackets are removed, a bare
+  10-digit number or one starting with 0 or 91 becomes `+91...`, and an Indian number must have exactly 10 digits
+  after `+91`. Anything else must already be a valid +E.164 number, or it is refused.
 - A `scheduling` block switches on `check_availability` and `book_appointment`. A day missing from `hours` is
   closed. Set `"ask_address": false` for a business that doesn't need an address (a clinic, for example).
 - `notify.owner_to` is set automatically when the owner taps the Telegram link, along with `owner_channel`
@@ -267,6 +322,12 @@ A tenant that takes bookings and sends alerts also has:
   the date, time and name, wait for a yes, then book and read out the confirmation code. The prompt forbids
   inventing times, codes or availability. The server checks the slot again, and a unique index in SQLite stops two
   bookings for the same slot.
+- **Caller name:** `book_appointment` refuses a missing or placeholder name (such as "not provided" or "unknown")
+  with `name_required` before it takes a slot, and the prompt tells the model to ask the caller for a name.
+- **Cancelling:** the caller gives the confirmation code, and the server cancels only a future booking whose code
+  and phone number both match, so the model never chooses which booking to cancel. Every failure returns the same
+  `booking_not_found`, so a caller can't find out which codes exist. After 3 failed tries in one call the tool
+  answers `too_many_attempts`. A cancelled slot is offered again.
 - **Messages and leads:** `save_note` passes a message to the owner. `save_lead` is for a caller who wants a quote,
   a callback or a visit but isn't booking: it saves their name, need, address and best time. The agent says a
   message was passed on only after the tool returns ok. Notes and leads share a limit of 10 per call.
@@ -276,7 +337,8 @@ A tenant that takes bookings and sends alerts also has:
 - **Caller number:** when the session is given a caller number, the agent never asks for it. Otherwise it asks
   for one. The owner's alert marks a caller-ID number "caller ID" and a spoken one "given by caller, not verified".
 - **Confirmations:** the agent says a confirmation was sent only if the booking result has `confirmation_sent`
-  true. Today that is true whenever the message was written to `outbox.jsonl` (see Known issues, item 2).
+  true. That is true only when the channel reports `delivered`. The `outbox` channel only writes a file, so it
+  reports `delivered: false`, and no customer confirmation can be delivered until an SMS or WhatsApp channel exists.
 - **Spoken replies:** on a spoken turn, replies are one or two short plain sentences with no lists or markdown.
 - **Tenant and caller phone are set by the server.** The model never sees or sets `tenant_id` or the caller ID
   number, and an unknown dialed number never falls back to a default tenant.
@@ -320,8 +382,9 @@ Model names change often, so check them against your account's current model lis
 
 ## Known issues
 
-1. **`confirmation_sent` can be true when nothing was delivered.** A confirmation written to `outbox.jsonl`
-   counts as sent, so the agent can tell a caller that a confirmation message was sent.
+1. **No customer confirmation can be delivered.** `send()` has no SMS or WhatsApp channel, and the Telegram channel
+   would receive a phone number where it needs a chat id. `confirmation_sent` is now true only when a channel
+   reports `delivered`, so the agent no longer claims a message was sent, but the caller still gets nothing.
 2. **`report.py` fails with a `KeyError` for a tenant without a `scheduling` block.**
 3. **No call is transferred.** `agent.py` never passes the `transfer` argument to `Session`, so
    `transferring` can't happen. With owner alerts configured the result is `callback_requested`, and for a tenant
@@ -332,11 +395,12 @@ Model names change often, so check them against your account's current model lis
 5. `agent.py` ingests with `only_verified=False`, so unreviewed transcriptions are served. A vision model can
    misread numbers and units, so check prices, hours and warnings against the PDF before you verify a page.
 6. `.gitignore` does not list `outbox.jsonl`, which holds names, phone numbers and addresses. Add it before the
-   next commit.
+   next commit, together with `crm_stub.jsonl`, `test.db`, `test_crm.db`, `test_cancel.db` and
+   `test_crm_stub.jsonl`.
 7. A lead is stored as a note starting `LEAD:`, and the address is saved inside the booking's notes. The `notes`
    field the model can pass is not included in the owner's alert.
-8. Alerts are sent inside the tool call, which adds a fraction of a second to that turn, and there is no retry or
-   queue. A typed-in number is shown to the owner as unverified, and web chat has no caller ID at all.
+8. Owner alerts are sent inside the tool call, which adds a fraction of a second to that turn, and there is no
+   retry or queue for them (the CRM sync does have one). A typed-in number is shown to the owner as unverified, and web chat has no caller ID at all.
 9. A tenant has one owner chat. The Telegram link is first-tap-wins, and the command waits by polling the bot,
     so don't run two programs that read the same bot at once.
 10. Call logs, `voicedesk.db`, alerts and `voicedesk.log` contain callers' names, numbers, addresses and
@@ -352,6 +416,19 @@ Model names change often, so check them against your account's current model lis
 15. The model fallback and the Telegram flow have not been exercised by any automated test. The embedding model
     is English-focused, so test a multilingual model before serving other languages. Near-duplicate chunks from
     repeated manual sections can crowd out other results.
+16. **The CRM can drift from `bookings`.** A booking or cancellation is saved first and queued second. If the code
+    fails between the two (this happened once with a typo in `cancel_booking`), the database and the CRM disagree
+    and nothing repairs it. A reconciliation job that compares the two is not built.
+17. `bookings.py` has `DB = "voicedesk.db"` hard-coded and ignores `VOICEDESK_DB`. The variable moves only the CRM
+    queue, so a test call that books a slot still writes to the real `voicedesk.db`.
+18. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
+    The real backend needs a policy for updating an existing contact.
+19. The prompt asks for a read-back before booking, and the model sometimes skips it. The name check is a short
+    blocklist, so it does not catch every placeholder, and nothing checks that the name was said by the caller.
+20. There is no reschedule tool. A caller who asks to change a booking gets a call-me request, and the model may
+    book a new slot while the old one stays booked.
+21. A job in the queue that fails permanently is marked `dead` and nothing alerts anyone. Add monitoring before the
+    real backend goes live.
 
 ## Roadmap
 
@@ -360,6 +437,16 @@ Model names change often, so check them against your account's current model lis
 - [x] Address capture, lead capture, required callback number
 - [x] Caller number argument passed from `agent.py` into `Session`
 - [x] Model fallback for the chat and the call summary
+- [x] CRM outbox: queue, worker with retries, producer, stub backend, wired into booking and cancelling
+- [x] Cancel a booking by confirmation code and caller number
+- [x] Refuse placeholder caller names before a slot is taken
+- [x] `confirmation_sent` true only when a message was actually delivered
+- [x] Tests for the CRM queue, worker, name check and cancelling (`test_crm.py`)
+- [ ] Real CRM backend (needs database access, collection names and a sample record of each type)
+- [ ] Reconciliation between `bookings` and the CRM, and an alert for `dead` jobs
+- [ ] Read-back before booking enforced by the server
+- [ ] Reschedule tool
+- [ ] Make `bookings.py` read the database path from `VOICEDESK_DB`
 - [ ] Customer confirmation by SMS or an approved WhatsApp template, behind the same `send()` function
 - [ ] Real transfer to the owner's phone, once telephony exists
 - [ ] Evaluation set per tenant, then choose `min_score` from the results
@@ -368,13 +455,18 @@ Model names change often, so check them against your account's current model lis
 - [ ] FastAPI server: web chat endpoint, session store with idle timeout, site key per tenant
 - [ ] Live microphone and streaming speech, then barge-in and call limits
 - [ ] Portal: profile, document upload with status, test call, call list, Telegram link for owners
-- [ ] Telephony: local softphone first, then one real number
+- [ ] Streaming speech in and out, measured against a latency budget of about 1.5 s per turn
+- [ ] Telephony: browser or local microphone first, then one real number. `session.close()` and `crm.flush()` must
+      run when the line drops, not only when someone types quit
 
 ## Telephony and privacy notes
 
 - A phone call reaches your software only if a carrier delivers it. Each tenant needs a number on a carrier
   you control, and a business can forward its existing number to it.
 - Develop with a browser or laptop microphone first, and buy a real number only for the final demo.
+- The CRM queue (`crm_outbox` in `voicedesk.db`) and the stub file `crm_stub.jsonl` hold callers' names and phone
+  numbers, like the call logs. Keep them out of git and decide how long to keep them. Writing into a real CRM
+  database needs the owner of that database to agree first.
 - Tell callers they are speaking to an AI, and tell them if the call is recorded or logged. Call logs hold what
   callers say, so keep `calls/` out of git and decide how long to keep it. Sending caller audio to a model
   provider raises consent and data-protection questions (for example India's DPDP Act); check them before

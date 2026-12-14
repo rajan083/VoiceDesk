@@ -10,6 +10,7 @@ import notify
 import rag_pipeline as rag
 import tenant_config as tc
 from calllog import CallLog, summarize
+from crm.producer import enqueue_booking, enqueue_cancel
 
 _log = logging.getLogger("voicedesk.session")
 
@@ -33,19 +34,33 @@ BASE_PROMPT = (
     "Say you are transferring them only if the result status is transferring. If the status is "
     "callback_requested, say the owner has been notified and will call them back. If it is not_available, "
     "say you can't reach the owner right now and offer to take a message. "
-    "If a tool returns the error phone_required, ask the caller for a phone number they can be reached on, "
+    "If a tool returns the error name_required, ask the caller for their name, then call the tool again. "
     "then call the tool again with it. "
     "Say a confirmation message was sent only if the booking result has confirmation_sent true."
+    "To cancel a booking, ask for the confirmation code, check that the caller wants to cancel it, "
+    "then call cancel_booking. Say it is cancelled only if the tool returns ok. "
+    "If it returns booking_not_found, say you could not find a booking with that code, and never say why. "
 )
 
 VOICE_RULES = " Reply in one or two short plain sentences, with no lists or markdown."
 
 def _contact(caller_phone, phone):
-    """The number to reach the caller on: caller ID if there is one, else what they said (7 to 15 digits), else ''."""
     if caller_phone:
         return caller_phone
-    p = re.sub(r"[^\d+]", "", phone or "")
-    return p[:16] if 7 <= len(re.sub(r"\D", "", p)) <= 15 else ""
+    try: 
+        return tc.to_e164(phone)
+    except ValueError:
+        return ""
+    
+PLACEHOLDERS = {"not provided", "unknown", "n/a", "na", "none", "caller", "customer", "name"}
+
+def _real_name(caller_name=None):
+    n= (caller_name or "").strip().lower()
+    if len(n)<2:
+        return False
+    if n in PLACEHOLDERS:
+        return False
+    return True
 
 def _should_fall_back(e):
     """Overload, rate limit or a model your key can't use: try the next model. Other errors are real bugs."""
@@ -131,7 +146,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
                          phone: str = "", notes: str = "") -> dict:
         """Book one slot. start is YYYY-MM-DDTHH:MM. address is where the work is needed. phone only if the
         caller's number is not already known. Call only after the caller confirmed the time and name."""
-        key = (start, caller_name.strip().lower())
+        key = (start, (caller_name or "").strip().lower())
         if key in booked:
             return booked[key]
         contact = _contact(caller_phone, phone)
@@ -141,19 +156,45 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             return out
         if address:
             notes = f"Address: {address}. {notes}".strip()          # keeps bookings.py unchanged
+        if not _real_name(caller_name):
+            out = {"ok": False, "error": "name_required"}
+            log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name}, result=out)
+            return out
         out = bookings.book(tenant_id, sch, start, caller_name, contact, service, notes)
         log.add("tool", "book_appointment",
                 args={"start": start, "caller_name": caller_name, "address": address,
                       "service": service, "phone": phone, "notes": notes}, result=out)
         if out.get("ok"):
+            if contact:
+                enqueue_booking(tenant_id, log.id, start, sch["timezone"], caller_name, contact, service, out["code"])
             sent = notify.booking_alerts(tenant_id, out, start, caller_name, service,
                                          caller_phone, address, contact)
             log.add("tool", "notify", result=sent)
-            out = {**out, "confirmation_sent": bool(sent.get("customer", {}).get("ok"))}
+            out = {**out, "confirmation_sent": bool(sent.get("customer", {}).get("delivered"))}
             booked[key] = out
+            log.add("tool", "book_result", result=out)
+        return out
+    
+    cancels= {"failed": 0}
+    
+    def cancel_booking(code: str, phone: str = "") -> dict:
+        """Cancel the caller's own booking. code is the confirmation code they were given.
+        phone only if the caller's number is not already known. Call only after the caller confirmed they want to cancel."""
+        contact= _contact(caller_phone, phone)
+        if not contact:
+            out= {"ok": False, "error": "phone_required"}
+        elif cancels["failed"]>=3:
+            out= {"ok": False, "error": "too_many_attempts"}
+        else:
+            out= bookings.cancel(tenant_id, code, contact)
+            if out.get("ok"):
+                enqueue_cancel(tenant_id, log.id, out['code'], out['start_utc'])
+            if not out.get("ok"):
+                cancels['failed'] += 1
+        log.add("tool", "cancel_booking", args={"code": code}, result=out)
         return out
 
-    return [save_note, save_lead, transfer_to_owner] + ([check_availability, book_appointment] if sch else [])
+    return [save_note, save_lead, transfer_to_owner] + ([check_availability, book_appointment, cancel_booking] if sch else [])
 
 
 class Session:

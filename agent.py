@@ -7,6 +7,7 @@ import tenant_config as tc
 from tts import tts_llm
 from stt import stt_llm
 from session import Session
+import crm
 
 load_dotenv()
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -71,7 +72,7 @@ if __name__ == "__main__":
     if not TENANT_ID:
         sys.exit(f"no tenant matches {sys.argv[1]!r}")
     try:
-        caller = tc.normalize_number(sys.argv[2]) if len(sys.argv) == 3 else None
+        caller = tc.to_e164(sys.argv[2]) if len(sys.argv) == 3 else None
     except ValueError as e:
         sys.exit(str(e))
         
@@ -86,32 +87,38 @@ if __name__ == "__main__":
         sys.exit(1)
     print("\nType exit/quit to exit.\n")
     session= Session(TENANT_ID, client, MODEL, caller_phone=caller)
-    while True:
-        q = input("You: ").strip()
-        if q.lower() in ("exit", "quit"):
+    try:
+        while True:
+            q = input("You: ").strip()
+            if q.lower() in ("exit", "quit"):
+                break
+            if not q:
+                continue
+            if q.lower().endswith(".wav"):
+                try:
+                    heard, reply, hits = voice_answer(session, q)
+                except Exception:
+                    log.exception("voice turn failed")
+                    print("Response: Sorry, I'm having trouble right now. Please try again in a moment.\n")
+                    continue
+                print(f"Heard: {heard}\nResponse: {reply}")
+                print("Sources:", ", ".join(sorted({h["source"] for h in hits})) or "none", "\n")
+                os.startfile("reply.wav")
+                continue
             try:
-                print(session.close() or "")
+                reply, hits = session.turn(q)
             except Exception:
-                log.exception("summary failed")
-            break
-        if not q:
-            continue
-        if q.lower().endswith(".wav"):
-            try:
-                heard, reply, hits = voice_answer(session, q)
-            except Exception:
-                log.exception("voice turn failed")
+                log.exception("turn failed on every model")
                 print("Response: Sorry, I'm having trouble right now. Please try again in a moment.\n")
                 continue
-            print(f"Heard: {heard}\nResponse: {reply}")
-            print("Sources:", ", ".join(sorted({h["source"] for h in hits})) or "none", "\n")
-            os.startfile("reply.wav")
-            continue
+            print(f"Response: {reply}")
+            log.info("Sources: %s", ", ".join(sorted({h["source"] for h in hits})) or "none")
+    finally:
         try:
-            reply, hits = session.turn(q)
+            print(session.close() or "")
         except Exception:
-            log.exception("turn failed on every model")
-            print("Response: Sorry, I'm having trouble right now. Please try again in a moment.\n")
-            continue
-        print(f"Response: {reply}")
-        log.info("Sources: %s", ", ".join(sorted({h["source"] for h in hits})) or "none")
+            log.exception("summary failed")
+        try:
+            crm.flush()
+        except Exception:
+            log.exception("crm flush failed")

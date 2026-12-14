@@ -22,12 +22,15 @@ def send(channel, to, body):
         if channel == "outbox":
             with open("outbox.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "to": to, "body": body},ensure_ascii=False) + "\n")
+            return {"ok": True, "delivered": False}
+        
         elif channel == "telegram":
             _post(f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
                   urllib.parse.urlencode({"chat_id": to, "text": body}).encode())
+            return {"ok": True, "delivered": True}
+        
         else:
             return {"ok": False, "error": "unknown_channel"}
-        return {"ok": True}
     
     except Exception as e:
         log.exception("send failed channel=%s", channel)
