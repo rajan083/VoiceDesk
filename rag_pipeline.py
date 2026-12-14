@@ -6,7 +6,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 KB_DIR = os.path.join(BASE_DIR, "kb")                    # kb/<tenant_id>/**/*.md
 STORE_DIR = os.path.join(BASE_DIR, "vector_store")
 EMBEDDING_MODEL = "all-MiniLM-L6-v2"   # swap after your bake-off
-INGEST_VERSION = "v4"        # bump when chunking changes -> everything re-ingests
+INGEST_VERSION = "v5"        # bump when chunking changes -> everything re-ingests
 MODEL_DIR = os.path.join(BASE_DIR, "models", EMBEDDING_MODEL)
 
 BREAKPOINT_PERCENTILE = 90   # higher = fewer, larger chunks

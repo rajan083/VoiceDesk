@@ -21,8 +21,7 @@ def tts_llm(prompt, filename="speech.wav", voice="Kore"):
             ),                                        
         )
     )
-    if response.usage_metadata:
-        usage= response.usage_metadata
+    usage= response.usage_metadata
     pcm= response.candidates[0].content.parts[0].inline_data.data
     with wave.open(filename, 'wb') as f:
         f.setnchannels(1)
@@ -31,9 +30,9 @@ def tts_llm(prompt, filename="speech.wav", voice="Kore"):
         f.writeframes(pcm)
     
     return (filename,
-            f"Prompt tokens: {usage.prompt_token_count}",
-            f"Output tokens: {usage.candidates_token_count}",
-            f"Total tokens: {usage.total_token_count}"
+            f"Prompt tokens: {getattr(usage, 'prompt_token_count', None)}",
+            f"Output tokens: {getattr(usage, 'candidates_token_count', None)}",
+            f"Total tokens: {getattr(usage, 'total_token_count', None)}"
             )
 
 if __name__ == "__main__":

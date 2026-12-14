@@ -1,7 +1,6 @@
 import os, sys, logging, time
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
 import rag_pipeline as rag
 import tenant_config as tc
 from tts import tts_llm
@@ -13,41 +12,6 @@ load_dotenv()
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 MODEL = "gemini-3.1-flash-lite"   # verify
 log = logging.getLogger("voicedesk.agent")
-
-
-def llm(system, user):
-    try:
-        r = client.models.generate_content(
-            model=MODEL, contents=user,
-            config=types.GenerateContentConfig(system_instruction=system, temperature=0.2))
-    except Exception:
-        log.exception("gemini call failed")
-        raise
-    u = r.usage_metadata
-    log.info("tokens prompt=%s output=%s thoughts=%s total=%s",
-             getattr(u, "prompt_token_count", None), getattr(u, "candidates_token_count", None),
-             getattr(u, "thoughts_token_count", None), getattr(u, "total_token_count", None))
-    return r.text
-
-
-def answer(tenant_id, question, voice=False):
-    r = tc.load_tenant(tenant_id)["retrieval"]
-    kw = dict(top_k=r["top_k"], min_score=r["min_score"])
-    hits = (rag.search(tenant_id, question, tier="concept", **kw)
-            or rag.search(tenant_id, question, tier="raw", **kw))
-    log.info("tenant=%s q=%r hits=%s", tenant_id, question,
-             [(h["source"], h["tier"], h["score"]) for h in hits])
-    if not hits:
-        log.warning("tenant=%s no hits for q=%r", tenant_id, question)
-    context = "\n\n".join(h["text"] for h in hits) or "(nothing relevant found)"
-    system = "Answer using only the context. If it has no answer, say you don't know."
-    if voice:
-        system += " Reply in one or two short plain sentences, with no lists or markdown."
-    user = f"<context>\n{context}\n</context>\n\nQuestion: {question}"
-    t0 = time.time()
-    reply = llm(system, user)
-    log.info("tenant=%s llm_ms=%d\nreply:\n%s", tenant_id, (time.time() - t0) * 1000, reply)
-    return reply, hits
 
 
 def voice_answer(session, audio_path, out_path="reply.wav"):
@@ -102,8 +66,8 @@ if __name__ == "__main__":
                     print("Response: Sorry, I'm having trouble right now. Please try again in a moment.\n")
                     continue
                 print(f"Heard: {heard}\nResponse: {reply}")
-                print("Sources:", ", ".join(sorted({h["source"] for h in hits})) or "none", "\n")
-                os.startfile("reply.wav")
+                if sys.platform == "win32":
+                    os.startfile("reply.wav")
                 continue
             try:
                 reply, hits = session.turn(q)

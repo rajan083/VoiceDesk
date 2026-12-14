@@ -2,8 +2,7 @@
 
 import os, re, json, logging
 import tenant_config as tc
-import urllib.request, urllib.parse, smtplib, time
-from email.message import EmailMessage
+import urllib.request, urllib.parse, time
 import datetime as dt
 
 log = logging.getLogger("voicedesk.notify")
@@ -17,7 +16,7 @@ def _post(url, data, headers=None):
         return r.status
 
 def send(channel, to, body):
-    """channel: outbox | telegram | email | whatsapp. Returns {'ok': bool} and never raises."""
+    """channel: outbox | telegram . Returns {'ok': bool} and never raises."""
     try:
         if channel == "outbox":
             with open("outbox.jsonl", "a", encoding="utf-8") as f:
