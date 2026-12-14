@@ -108,12 +108,6 @@ def chunk_body(body, model):
         return [body]
     return merge_tiny(semantic_chunks(body, model))
 
-def chunk_body(body, model):
-    body = body.strip()
-    if len(body.split()) <= MAX_CHUNK_TOKENS:          # an OKF concept stays whole
-        return [body] if body else []
-    return merge_tiny(semantic_chunks(body, model))
-
 
 _FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?(.*)$", re.S)
 

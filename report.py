@@ -36,9 +36,10 @@ def transcript(tenant_id, call_id):
 
 def report(tenant_id):
     cfg = tc.load_tenant(tenant_id)
-    tz = ZoneInfo(cfg["scheduling"]["timezone"])
+    sch =cfg.get("scheduling")
+    tz = ZoneInfo(sch["timezone"] if sch else "UTC")
     lines = [f"# {cfg['business_name']}", "", "## Upcoming bookings"]
-    rows = bookings.upcoming_bookings(tenant_id)
+    rows = bookings.upcoming_bookings(tenant_id) if sch else []
     lines += [f"- {_local(r[0], tz)}: {r[1]}" + (f" ({r[2]})" if r[2] else "")
               + (f", {r[3]}" if r[3] else "") + (f". Note: {r[4]}" if r[4] else "") + f" [code {r[5]}]"
               for r in rows] or ["- none"]
