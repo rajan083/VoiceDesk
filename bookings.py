@@ -1,8 +1,12 @@
-import sqlite3, secrets, json
-from datetime import datetime, timedelta, date, time
+import os, sqlite3, secrets
+from dotenv import load_dotenv
+from datetime import datetime, timedelta, time
 from zoneinfo import ZoneInfo
 
-DB = "voicedesk.db"
+load_dotenv()
+
+DB = os.environ.get("VOICEDESK_DB", "voicedesk.db")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bookings(
   id INTEGER PRIMARY KEY,

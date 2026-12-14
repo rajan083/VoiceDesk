@@ -91,7 +91,7 @@ VoiceDesk/
   crm/                  CRM sync: queue, worker and backends (see "CRM sync")
     __init__.py           public functions: enqueue_booking, enqueue_cancel, flush
     base.py               RetryableError and PermanentError
-    outbox.py             the crm_outbox table and add(); database path from VOICEDESK_DB
+    outbox.py             the crm_outbox table and add(); database path from VOICEDESK_DB, default voicedesk.db (the tests set it)
     producer.py           enqueue_booking and enqueue_cancel; never raise into a call
     worker.py             process_one: retry with backoff, dead after 3 tries
     stub.py               StubBackend: writes crm_stub.jsonl instead of calling a CRM
@@ -224,12 +224,13 @@ never `voicedesk.db`.
 **7. Try the CRM sync**
 
 ```powershell
-$env:VOICEDESK_DB = "test.db"                  # keep the queue out of the real database (see Known issues, item 17)
 python agent.py "Plumbing Agency" 6283060669   # book a slot, then type quit
-python -c "import sqlite3; print(sqlite3.connect('test.db').execute('select kind, status, idem_key from crm_outbox').fetchall())"
+python -c "import sqlite3; print(sqlite3.connect('voicedesk.db').execute('select kind, status, idem_key from crm_outbox').fetchall())"
 Get-Content crm_stub.jsonl                      # what the stub backend received
-Remove-Item Env:VOICEDESK_DB
 ```
+
+During development there is one database, `voicedesk.db`, and the queue lives in it next to the bookings. Delete
+the file (and `crm_stub.jsonl`) to start clean. `test_crm.py` uses its own throwaway files.
 
 A successful booking leaves a `booking` row, `done` after the call ends, and a contact line and an appointment line
 in `crm_stub.jsonl`. Cancelling it in a later call adds a `cancel` row and a `cancel_appointment` line. A job that
@@ -419,15 +420,13 @@ Model names change often, so check them against your account's current model lis
 16. **The CRM can drift from `bookings`.** A booking or cancellation is saved first and queued second. If the code
     fails between the two (this happened once with a typo in `cancel_booking`), the database and the CRM disagree
     and nothing repairs it. A reconciliation job that compares the two is not built.
-17. `bookings.py` has `DB = "voicedesk.db"` hard-coded and ignores `VOICEDESK_DB`. The variable moves only the CRM
-    queue, so a test call that books a slot still writes to the real `voicedesk.db`.
-18. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
+17. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
     The real backend needs a policy for updating an existing contact.
-19. The prompt asks for a read-back before booking, and the model sometimes skips it. The name check is a short
+18. The prompt asks for a read-back before booking, and the model sometimes skips it. The name check is a short
     blocklist, so it does not catch every placeholder, and nothing checks that the name was said by the caller.
-20. There is no reschedule tool. A caller who asks to change a booking gets a call-me request, and the model may
+19. There is no reschedule tool. A caller who asks to change a booking gets a call-me request, and the model may
     book a new slot while the old one stays booked.
-21. A job in the queue that fails permanently is marked `dead` and nothing alerts anyone. Add monitoring before the
+20. A job in the queue that fails permanently is marked `dead` and nothing alerts anyone. Add monitoring before the
     real backend goes live.
 
 ## Roadmap
@@ -446,7 +445,6 @@ Model names change often, so check them against your account's current model lis
 - [ ] Reconciliation between `bookings` and the CRM, and an alert for `dead` jobs
 - [ ] Read-back before booking enforced by the server
 - [ ] Reschedule tool
-- [ ] Make `bookings.py` read the database path from `VOICEDESK_DB`
 - [ ] Customer confirmation by SMS or an approved WhatsApp template, behind the same `send()` function
 - [ ] Real transfer to the owner's phone, once telephony exists
 - [ ] Evaluation set per tenant, then choose `min_score` from the results

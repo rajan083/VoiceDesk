@@ -3,7 +3,7 @@ from datetime import datetime, date
 from zoneinfo import ZoneInfo
 import bookings
 
-os.environ["VOICEDESK_DB"] = "test_crm.db"     # tests never touch voicedesk.db
+os.environ["VOICEDESK_DB"] = "test_crm.db"
 STUB = "test_crm_stub.jsonl"
 
 from crm.outbox import connect
