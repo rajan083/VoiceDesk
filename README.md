@@ -394,9 +394,9 @@ Model names change often, so check them against your account's current model lis
    than the embedding model's limit. `toc_files` in the ingest result is always empty.
 5. `agent.py` ingests with `only_verified=False`, so unreviewed transcriptions are served. A vision model can
    misread numbers and units, so check prices, hours and warnings against the PDF before you verify a page.
-6. `.gitignore` does not list `outbox.jsonl`, which holds names, phone numbers and addresses. Add it before the
-   next commit, together with `crm_stub.jsonl`, `test.db`, `test_crm.db`, `test_cancel.db` and
-   `test_crm_stub.jsonl`.
+6. `.gitignore` already covers `*.db`, `*.jsonl`, `*.log`, `*.wav`, `calls/`, `models/` and the data folders, so
+   `outbox.jsonl`, `crm_stub.jsonl`, `voicedesk.db` and the test databases stay out of git. They hold names, phone
+   numbers and addresses. A new data file with a different extension must be added by hand.
 7. A lead is stored as a note starting `LEAD:`, and the address is saved inside the booking's notes. The `notes`
    field the model can pass is not included in the owner's alert.
 8. Owner alerts are sent inside the tool call, which adds a fraction of a second to that turn, and there is no
