@@ -45,7 +45,7 @@ def _tok():
     return _model().tokenizer
 
 def _token_counts(texts):
-    return [len(ids) for ids in _tok()(texts, add_special_tokens=False)["input_ids"]]
+    return [len(ids) for ids in _tok()(texts, add_special_tokens=False, verbose=False)["input_ids"]]
 
 def ntokens(text):
     return _token_counts([text])[0]
