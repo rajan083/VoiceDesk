@@ -10,6 +10,15 @@ def _run(backend, kind, p, idem_key):
         return backend.create_appointment(cid, start_utc=p["start_utc"], service=p["service"], code=p["code"], idem_key=idem_key)
     if kind == "cancel":
         return backend.cancel_appointment(booking_idem_key=p["booking_idem_key"], code=p["code"], idem_key=idem_key)
+    
+    if kind == "lead":
+        cid = backend.upsert_contact(p["phone"], p["caller_name"])
+        return backend.create_lead(cid, need=p["need"], address=p["address"],
+                                   callback_time=p["callback_time"], idem_key=idem_key)
+    if kind in ("note", "summary"):
+        cid = backend.upsert_contact(p["phone"], None)       # name unknown here
+        return backend.add_note(cid, kind=kind, text=p["text"], call_id=p["call_id"], idem_key=idem_key)
+    
     raise PermanentError(f"unknown job kind {kind!r}")
 
 

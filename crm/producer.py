@@ -1,4 +1,4 @@
-import logging
+import logging, hashlib
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -25,3 +25,32 @@ def enqueue_cancel(tenant_id, call_id, code, start_utc):
     except Exception:
         log.exception("crm enqueue failed")
         return None
+
+
+def _h(text):
+    return hashlib.sha1((text or "").strip().lower().encode()).hexdigest()[:10]
+
+
+def _enqueue(tenant_id, kind, key, payload):
+    try:
+        return add(tenant_id, kind, key, payload)
+    except Exception:
+        log.exception("crm enqueue failed")
+        return None
+
+
+def enqueue_lead(tenant_id, call_id, caller_name, need, address, callback_time, phone):
+    # one record per distinct need in a call: the same need said twice is ignored
+    return _enqueue(tenant_id, "lead", f"lead:{tenant_id}:{call_id}:{_h(need)}",
+                    {"call_id": call_id, "caller_name": caller_name, "need": need, "address": address,
+                     "callback_time": callback_time, "phone": phone})
+
+
+def enqueue_note(tenant_id, call_id, note, phone):
+    return _enqueue(tenant_id, "note", f"note:{tenant_id}:{call_id}:{_h(note)}",
+                    {"call_id": call_id, "text": note, "phone": phone})
+
+
+def enqueue_summary(tenant_id, call_id, text, phone):
+    return _enqueue(tenant_id, "summary", f"summary:{tenant_id}:{call_id}",
+                    {"call_id": call_id, "text": (text or "")[:2000], "phone": phone})
