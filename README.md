@@ -45,8 +45,9 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Speech in/out (`stt.py`, `tts.py`) | [partial] | Works on `.wav` files, one request at a time, not streaming |
 | Customer confirmation message | [partial] | Code exists, but it only writes to `outbox.jsonl`. Nothing reaches the customer. `confirmation_sent` is now true only when a channel reports `delivered`, so the agent no longer claims a message was sent |
 | CRM sync (`crm/`) | [built] | Bookings, cancellations, moves, leads, notes and the call summary go into a `crm_outbox` queue and a worker pushes them to a backend with retries. Only the stub backend exists |
+| Queue tools (`crm_admin.py`) | [built] | `status` (counts, age of the oldest waiting job, dead jobs with their errors; exit code 1 when one exists), `requeue` (dead jobs back to pending) and `reconcile` (a dry run unless you add `--apply`; `--since <date>` limits it) |
 | Real CRM backend | [planned] | Waiting for database access and a sample record of each type; the target system is not decided |
-| Reconciliation between `bookings` and the CRM | [planned] | Needed because a failure between the two writes leaves them out of step |
+| Reconciliation between `bookings` and the CRM | [partial] | `crm_admin.py reconcile` compares `bookings` with the queue and queues what is missing. It cannot compare with the CRM itself until a real backend can read from it, and nothing runs it automatically |
 | Review gate (`verified: true`) | [partial] | Implemented, but `agent.py` ingests with `only_verified=False` |
 | Retrieval tuning and evaluation set | [planned] | `min_score` is a per-tenant setting, not yet measured |
 | Automated tests (`test_crm.py`) | [partial] | 27 tests: CRM queue and worker, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads and notes. Nothing yet for retrieval, model fallback or Telegram, and the model itself is only tested by hand |
@@ -97,6 +98,7 @@ VoiceDesk/
   agent.py              entry point: resolves the tenant, indexes pages, chat loop, .wav input
   session.py            one Session per call: prompt, tools, retrieval, model fallback, call log, summary
   bookings.py           availability, bookings, cancelling, rescheduling and notes in SQLite (voicedesk.db)
+  crm_admin.py          queue status, requeue of dead jobs, reconcile of bookings that never reached the queue
   crm/                  CRM sync: queue, worker and backends (see "CRM sync")
     __init__.py           public functions: enqueue_booking, enqueue_cancel, flush
     base.py               RetryableError and PermanentError
@@ -248,6 +250,22 @@ and a new booking. A quote request (`save_lead`) adds a `create_lead` line, and 
 line; the call summary is an `add_note` line with `kind: summary`. A job that fails is retried after 15 s, then
 30 s, and is marked `dead` on the third failure. A permanent error is marked `dead` at once. The `last_error`
 column holds the reason.
+
+**8. Check and repair the CRM queue**
+
+```powershell
+python crm_admin.py status                      # counts, oldest waiting job, dead jobs with their errors
+python crm_admin.py requeue                     # dead jobs go back to pending, after you fixed the cause
+python crm_admin.py reconcile                   # list bookings that never reached the queue (changes nothing)
+python crm_admin.py reconcile --since 2026-12-15 --apply
+```
+
+A job is `pending` while it waits in the `crm_outbox` table, `done` once the backend accepted it, and `dead` after
+three failed tries or a permanent error. The worker runs when a call ends (`crm.flush()` in `agent.py`), or when
+you run `python -c "import crm; crm.flush()"`. `reconcile` reads two tables in `voicedesk.db`, `bookings` and
+`crm_outbox`, and queues a job for every booking or cancellation whose idempotency key is not in the queue. It
+skips bookings without a phone number, as the booking tools do. It does not read the CRM. Always run it without
+`--apply` first, and use `--since` once a real backend is connected, or every old test booking is sent.
 
 ## Tenant configuration
 
@@ -447,7 +465,8 @@ Model names change often, so check them against your account's current model lis
     repeated manual sections can crowd out other results.
 15. **The CRM can drift from `bookings`.** A booking, cancellation or move is saved first and queued second. If
     the code fails between the two (this happened once with a typo in `cancel_booking`), the database and the CRM
-    disagree and nothing repairs it. A reconciliation job that compares the two is not built.
+    disagree. `python crm_admin.py reconcile` finds bookings that never reached the queue and queues them, but it
+    compares `voicedesk.db` with the queue only, not with the CRM, and nothing runs it automatically.
 16. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
     Notes and summaries upsert the contact with a name of `None`, so the real backend must never overwrite an
     existing name with it, and needs a policy for updating a contact.
@@ -455,8 +474,8 @@ Model names change often, so check them against your account's current model lis
     booked after "hmm", and it once took a bare "haan" to a question about three times as a choice (the read-back
     still caught it). The name check is a short blocklist, so it does not catch every placeholder, and nothing
     checks that the name was said by the caller.
-18. A job in the queue that fails permanently is marked `dead` and nothing alerts anyone. Add monitoring before the
-    real backend goes live.
+18. A job in the queue that fails permanently is marked `dead`. `python crm_admin.py status` lists dead jobs and exits with code 1 when
+    there is one, but nothing runs it on a schedule or alerts the owner yet. Add that before the real backend goes live.
 19. **The customer is not told when a booking moves or is cancelled.** The only customer message is the booking
     confirmation, so once real SMS or WhatsApp exists, the customer would keep a message with the old time and code.
 20. **The claim check is partial.** It looks only at confirmation codes. A reply that says "I've cancelled it"
@@ -487,7 +506,9 @@ Model names change often, so check them against your account's current model lis
       a new booking and the old code is never returned again
 - [x] `report.py` works for a tenant without a `scheduling` block
 - [ ] Real CRM backend (needs database access, collection names and a sample record of each type)
-- [ ] Reconciliation between `bookings` and the CRM, and an alert for `dead` jobs
+- [x] `crm_admin.py`: queue status, requeue of dead jobs, and reconcile of bookings that never reached the queue
+- [ ] Run `crm_admin.py status` on a schedule and alert the owner about dead jobs; compare with the real CRM once a
+      backend can read from it
 - [ ] Customer confirmation, and a message on a move or cancellation, by SMS or an approved WhatsApp template,
       behind the same `send()` function
 - [ ] Real transfer to the owner's phone, once telephony exists
