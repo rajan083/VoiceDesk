@@ -1,16 +1,26 @@
-import os, time, json
+"""Run from the VoiceDesk folder:  python test_crm.py
+Uses test_crm.db and test_cancel.db only. It refuses to run against voicedesk.db."""
+import os
+
+# Must come before "import bookings" / "import session": they read VOICEDESK_DB at import time.
+os.environ["VOICEDESK_DB"] = "test_crm.db"
+
+import json, time, session
+from contextlib import contextmanager
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
+
 import bookings
-
-os.environ["VOICEDESK_DB"] = "test_crm.db"
-STUB = "test_crm_stub.jsonl"
-
-from crm.outbox import connect
-from crm.producer import enqueue_booking, enqueue_cancel
+from crm.outbox import connect, add
+from crm.producer import enqueue_booking, enqueue_cancel, enqueue_lead, enqueue_note, enqueue_summary
 from crm.stub import StubBackend
 from crm.base import RetryableError, PermanentError
 from crm.worker import process_one
+
+DB = os.environ["VOICEDESK_DB"]
+assert DB != "voicedesk.db", "refusing to run tests against the real database"
+STUB = "test_crm_stub.jsonl"
+session.notify.change_alert = lambda *a, **k: {} 
 
 A = ("demo", "c1", "2026-12-14T10:30", "Asia/Kolkata",
      "Asha", "+916283060669", "pipe repair", "AB12CD")
@@ -29,7 +39,7 @@ class Flaky(StubBackend):
 
 
 def reset():
-    for f in ("test_crm.db", STUB):
+    for f in (DB, STUB):
         if os.path.exists(f):
             os.remove(f)
 
@@ -40,6 +50,60 @@ def rows():
     c.close()
     return r
 
+
+def queue_count():
+    c = connect()
+    n = c.execute("SELECT COUNT(*) FROM crm_outbox").fetchone()[0]
+    c.close()
+    return n
+
+
+class FakeLog:
+    id = "call_test"
+
+    def add(self, *a, **k):
+        pass
+
+
+def tool(name, state=None):
+    import session
+    tools = session.make_tools("demo", {"timezone": "Asia/Kolkata"}, "+916283060669",
+                               FakeLog(), state=state)
+    return {t.__name__: t for t in tools}[name]
+
+
+def book_tool(state=None):
+    return tool("book_appointment", state)
+
+
+def fresh_db(name):
+    """Point bookings at a throwaway database file that starts empty."""
+    if os.path.exists(name):
+        os.remove(name)
+    bookings.DB = name
+
+def new_state(turn=1):
+    return {"turn": turn, "staged": None, "codes": set(), "live": set()}
+
+def all_tools(state=None):
+    import session
+    return {t.__name__: t for t in session.make_tools(
+        "demo", {"timezone": "Asia/Kolkata"}, PHONE, FakeLog(), state=state)}
+
+@contextmanager
+def stub_booking(taken):
+    """Replace the real booking and the alerts, so nothing touches voicedesk.db or sends a message."""
+    import session
+    old_book, old_alerts = session.bookings.book, session.notify.booking_alerts
+    session.bookings.book = lambda *a, **k: taken.append(a) or {"ok": True, "code": "ZZ99ZZ", "when": "x"}
+    session.notify.booking_alerts = lambda *a, **k: {}
+    try:
+        yield
+    finally:
+        session.bookings.book, session.notify.booking_alerts = old_book, old_alerts
+
+
+# ---------- outbox and worker ----------
 
 def test_duplicate_is_ignored():
     reset()
@@ -81,58 +145,94 @@ def test_permanent_error_is_not_retried():
     assert got == ["dead", None]
     status, attempts, ext, err = rows()[0]
     assert (status, attempts) == ("dead", 1)
-    
+
+
+def test_unknown_job_kind_goes_dead():
+    reset()
+    assert add("demo", "weird_kind", "weird:1", {}) == 1
+    b = StubBackend(STUB)
+    assert [process_one(b), process_one(b)] == ["dead", None]
+    status, attempts, ext, err = rows()[0]
+    assert (status, attempts) == ("dead", 1)
+    assert "unknown job kind" in err
+
+
+# ---------- name guard ----------
+
 def test_real_name():
     from session import _real_name as r
     assert r("Rajan") and r("Om")
     assert not (r(None) or r("") or r("not provided") or r("Unknown") or r("A"))
 
 
-class FakeLog:
-    id = "call_test"
-    def add(self, *a, **k):
-        pass
-
-def book_tool():
-    import session
-    tools = session.make_tools("demo", {"timezone": "Asia/Kolkata"}, "+916283060669", FakeLog())
-    return {t.__name__: t for t in tools}["book_appointment"]
-
-def queue_count():
-    c = connect()
-    n = c.execute("SELECT COUNT(*) FROM crm_outbox").fetchone()[0]
-    c.close()
-    return n
-
 def test_bad_name_is_refused_before_booking():
-    import session
     reset()
     taken = []
-    orig_book = session.bookings.book
-    orig_alerts = session.notify.booking_alerts
-    session.bookings.book = lambda *a, **k: taken.append(a) or {"ok": True, "code": "ZZ99ZZ"}
-    session.notify.booking_alerts = lambda *a, **k: {}
-    try:
+    with stub_booking(taken):
         out = book_tool()("2026-12-14T10:30", "not provided")
-    finally:
-        session.bookings.book = orig_book
-        session.notify.booking_alerts = orig_alerts
+        none_out = book_tool()("2026-12-14T10:30", None)
     assert out == {"ok": False, "error": "name_required"}
+    assert none_out == {"ok": False, "error": "name_required"}
     assert taken == []
     assert queue_count() == 0
 
 
+def test_good_booking_is_queued_for_the_crm():
+    reset()
+    taken = []
+    with stub_booking(taken):
+        out = book_tool()("2026-12-14T10:30", "Rajan")
+    assert out["ok"] is True and out["code"] == "ZZ99ZZ"
+    assert len(taken) == 1
+    assert queue_count() == 1
+
+
+# ---------- confirm gate ----------
+
+def test_gate_needs_a_later_turn_and_the_same_details():
+    reset()
+    taken = []
+    state = new_state()
+    book = book_tool(state)
+    first = ("2026-12-14T10:30", "Rajan")
+    refused = {"ok": False, "error": "confirm_required"}
+    with stub_booking(taken):
+        assert book(*first) == refused            # first call only stages it
+        assert book(*first) == refused            # same turn: the caller has not answered yet
+        assert taken == []
+
+        state["turn"] = 2                         # the caller spoke again
+        assert book("2026-12-14T11:00", "Rajan") == refused   # but the time changed: staged again
+        assert taken == []
+
+        state["turn"] = 3
+        assert book("2026-12-14T11:00", "Rajan")["ok"] is True
+        assert len(taken) == 1
+
+        again = book("2026-12-14T11:00", "Rajan")
+        assert again["ok"] is True       # a repeat returns the stored booking
+        assert len(taken) == 1           # and does not book twice
+
+
+def test_gate_checks_name_and_phone_before_staging():
+    reset()
+    state = new_state()
+    out = book_tool(state)("2026-12-14T10:30", "not provided")
+    assert out == {"ok": False, "error": "name_required"}
+    assert state["staged"] is None
+
+
+# ---------- cancel ----------
 
 CFG = {"timezone": "Asia/Kolkata", "hours": {"mon": ["09:00", "17:00"]},
        "slot_minutes": 30, "min_notice_minutes": 0}
 NOW = datetime(2030, 1, 6, 8, 0, tzinfo=ZoneInfo("Asia/Kolkata"))      # frozen clock, a Sunday
 SLOT = datetime(2030, 1, 7, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))    # the Monday after
 
+
 def test_cancel_frees_the_slot():
     orig_db = bookings.DB
-    bookings.DB = "test_cancel.db"
-    if os.path.exists("test_cancel.db"):
-        os.remove("test_cancel.db")
+    fresh_db("test_cancel.db")
     try:
         out = bookings.book("demo", CFG, "2030-01-07T10:00", "Asha Rao", "+916283060669", now=NOW)
         assert out["ok"]
@@ -145,7 +245,7 @@ def test_cancel_frees_the_slot():
         assert bookings.cancel("demo", code, "+916283060669", now=NOW)["ok"] is True
 
         again = bookings.cancel("demo", code, "+916283060669", now=NOW)
-        assert again == {"ok": False, "error": "booking_not_found" }
+        assert again == {"ok": False, "error": "booking_not_found"}
 
         assert SLOT in bookings.free_slots("demo", CFG, date(2030, 1, 7), NOW)
     finally:
@@ -163,12 +263,7 @@ def test_cancel_job_reaches_the_backend():
     assert r[0][2] == r[1][2]                 # same appointment id on both jobs
     ops = [json.loads(line)["op"] for line in open(STUB)]
     assert ops == ["upsert_contact", "create_appointment", "cancel_appointment"]
-    
 
-def tool(name):
-    import session
-    tools = session.make_tools("demo", {"timezone": "Asia/Kolkata"}, "+916283060669", FakeLog())
-    return {t.__name__: t for t in tools}[name]
 
 def test_cancel_tool_enqueues_a_cancel():
     import session
@@ -181,16 +276,248 @@ def test_cancel_tool_enqueues_a_cancel():
         session.bookings.cancel = orig
     assert out["ok"] is True
     assert queue_count() == 1
+
+
+# ---------- reschedule ----------
+
+SLOT2 = datetime(2030, 1, 7, 11, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+PHONE = "+916283060669"
+
+
+def test_reschedule_moves_the_booking():
+    orig_db = bookings.DB
+    fresh_db("test_resched1.db")
+    try:
+        old = bookings.book("demo", CFG, "2030-01-07T10:00", "Asha Rao", PHONE, "pipe repair", now=NOW)
+        out = bookings.reschedule("demo", CFG, old["code"], PHONE, "2030-01-07T11:00", now=NOW)
+        assert out["ok"] is True
+        assert out["old_code"] == old["code"] and out["code"] != old["code"]
+        assert out["caller_name"] == "Asha Rao" and out["service"] == "pipe repair"
+        free = bookings.free_slots("demo", CFG, date(2030, 1, 7), NOW)
+        assert SLOT in free and SLOT2 not in free
+        assert bookings.cancel("demo", old["code"], PHONE, now=NOW)["ok"] is False   # old code is dead
+        assert bookings.cancel("demo", out["code"], PHONE, now=NOW)["ok"] is True
+    finally:
+        bookings.DB = orig_db
+
+
+def test_reschedule_to_a_taken_slot_changes_nothing():
+    orig_db = bookings.DB
+    fresh_db("test_resched2.db")
+    try:
+        a = bookings.book("demo", CFG, "2030-01-07T10:00", "Asha Rao", PHONE, now=NOW)
+        bookings.book("demo", CFG, "2030-01-07T11:00", "Om Rao", "+911111111111", now=NOW)
+        out = bookings.reschedule("demo", CFG, a["code"], PHONE, "2030-01-07T11:00", now=NOW)
+        assert out == {"ok": False, "error": "slot_not_available"}
+        assert SLOT not in bookings.free_slots("demo", CFG, date(2030, 1, 7), NOW)   # a still holds 10:00
+    finally:
+        bookings.DB = orig_db
+
+
+def test_reschedule_needs_the_owner_of_the_booking():
+    orig_db = bookings.DB
+    fresh_db("test_resched3.db")
+    try:
+        a = bookings.book("demo", CFG, "2030-01-07T10:00", "Asha Rao", PHONE, now=NOW)
+        out = bookings.reschedule("demo", CFG, a["code"], "+910000000000", "2030-01-07T11:00", now=NOW)
+        assert out == {"ok": False, "error": "booking_not_found"}
+        assert bookings.reschedule("demo", CFG, a["code"], "", "2030-01-07T11:00", now=NOW)["ok"] is False
+        assert SLOT not in bookings.free_slots("demo", CFG, date(2030, 1, 7), NOW)
+    finally:
+        bookings.DB = orig_db
+
+
+def test_reschedule_tool_enqueues_cancel_and_booking():
+    import session
+    reset()
+    orig = session.bookings.reschedule
+    session.bookings.reschedule = lambda *a, **k: {
+        "ok": True, "old_code": "AB12CD", "old_start_utc": "2030-01-07T04:30Z", "code": "EF34GH",
+        "when": "Mon 07 Jan, 11:00 AM", "caller_name": "Asha Rao", "service": "pipe repair"}
+    try:
+        out = tool("reschedule_booking")("AB12CD", "2030-01-07T11:00")
+    finally:
+        session.bookings.reschedule = orig
+    assert out["ok"] is True
+    assert queue_count() == 2                 # one cancel, one booking
+
+
+def test_reschedule_tool_waits_for_confirmation():
+    import session
+    reset()
+    calls = []
+    orig = session.bookings.reschedule
+    session.bookings.reschedule = lambda *a, **k: calls.append(a) or {"ok": False, "error": "slot_not_available"}
+    state = new_state()
+    try:
+        move = tool("reschedule_booking", state)
+        assert move("AB12CD", "2030-01-07T11:00") == {"ok": False, "error": "confirm_required"}
+        assert calls == []                    # nothing was touched
+        state["turn"] = 2
+        move("AB12CD", "2030-01-07T11:00")
+        assert len(calls) == 1                # the confirmed call goes through
+    finally:
+        session.bookings.reschedule = orig
+    assert queue_count() == 0
+
+def test_owner_is_told_when_a_booking_moves_or_is_cancelled():
+    import session
+    reset()
+    seen = []
+    saved = (session.notify.change_alert, session.bookings.reschedule, session.bookings.cancel)
+    session.notify.change_alert = lambda *a, **k: seen.append(a) or {}
+    session.bookings.reschedule = lambda *a, **k: {
+        "ok": True, "old_code": "AB12CD", "old_start_utc": "2030-01-07T04:30Z", "code": "EF34GH",
+        "when": "x", "caller_name": "Asha Rao", "service": "pipe repair"}
+    session.bookings.cancel = lambda *a, **k: {"ok": True, "code": "EF34GH", "start_utc": "2030-01-07T05:30Z"}
+    try:
+        tool("reschedule_booking")("AB12CD", "2030-01-07T11:00")
+        tool("cancel_booking")("EF34GH")
+    finally:
+        session.notify.change_alert, session.bookings.reschedule, session.bookings.cancel = saved
+    assert [a[1] for a in seen] == ["moved", "cancelled"]
+    assert seen[0][2] == "2030-01-07T10:00"       # 04:30 UTC shown in local time
+    
+def test_claim_check_catches_stale_and_invented_codes():
+    from session import _bad_codes as bad
+    assert bad("Your code is B24103.", {"B24103"}, "") == []
+    assert bad("Re-booked, code B92E30.", {"B24103"}, "") == ["B92E30"]      # cancelled earlier
+    assert bad("Panchkula 134109", set(), "my pin is 134109") == []           # the caller said it
+    assert bad("Please wait for the decade DEFACE", set(), "") == []          # letters only: not a code
+
+
+def test_codes_are_issued_and_retired_by_the_tools():
+    reset()
+    taken = []
+    state = {"turn": 1, "staged": None, "codes": set(), "live": set()}
+    book = book_tool(state)
+    with stub_booking(taken):
+        book("2026-12-14T10:30", "Rajan")
+        state["turn"] = 2
+        assert book("2026-12-14T10:30", "Rajan")["ok"] is True
+    assert state["live"] == {"ZZ99ZZ"} and state["codes"] == {"ZZ99ZZ"}
+
+    import session
+    orig = session.bookings.cancel
+    session.bookings.cancel = lambda *a, **k: {"ok": True, "code": "ZZ99ZZ", "start_utc": "2030-01-07T04:30Z"}
+    try:
+        cancel = tool("cancel_booking", state)
+        assert cancel("ZZ99ZZ") == {"ok": False, "error": "confirm_required"}
+        state["turn"] = 3
+        cancel("ZZ99ZZ")
+    finally:
+        session.bookings.cancel = orig
+    assert state["live"] == set() and "ZZ99ZZ" in state["codes"]
+    
+@contextmanager
+def stub_owner_messages():
+    import session
+    saved = (session.bookings.add_note, session.notify.lead_alert, session.notify.note_alert)
+    session.bookings.add_note = lambda *a, **k: {"ok": True}
+    session.notify.lead_alert = lambda *a, **k: {}
+    session.notify.note_alert = lambda *a, **k: {}
+    try:
+        yield
+    finally:
+        session.bookings.add_note, session.notify.lead_alert, session.notify.note_alert = saved
+
+
+def test_cancel_tool_waits_for_confirmation():
+    import session
+    reset()
+    state = new_state()
+    seen = []
+    orig = session.bookings.cancel
+    session.bookings.cancel = lambda *a, **k: seen.append(a) or {
+        "ok": True, "code": "AB12CD", "start_utc": "2030-01-07T04:30Z"}
+    try:
+        cancel = tool("cancel_booking", state)
+        assert cancel("AB12CD") == {"ok": False, "error": "confirm_required"}
+        assert seen == []
+        state["turn"] = 2
+        assert cancel("AB12CD")["ok"] is True
+        assert len(seen) == 1
+    finally:
+        session.bookings.cancel = orig
+
+
+def test_lead_is_deduplicated_by_need():
+    reset()
+    L = ("demo", "c1", "Rajan", "quote for a new drain", "Panchkula", "evening", PHONE)
+    assert enqueue_lead(*L) == 1
+    assert enqueue_lead(*L) is None                                # same need again: one record
+    assert enqueue_lead("demo", "c1", "Rajan", "water heater check", "Panchkula", "", PHONE) == 2
+
+
+def test_lead_note_and_summary_reach_the_backend():
+    reset()
+    enqueue_lead("demo", "c1", "Rajan", "quote for a new drain", "Panchkula", "evening", PHONE)
+    enqueue_note("demo", "c1", "call me after 5", PHONE)
+    enqueue_summary("demo", "c1", "Caller: Rajan\nWanted: a quote", PHONE)
+    b = StubBackend(STUB)
+    assert [process_one(b) for _ in range(4)] == ["done", "done", "done", None]
+    ops = [json.loads(line)["op"] for line in open(STUB)]
+    assert ops == ["upsert_contact", "create_lead", "upsert_contact", "add_note",
+                   "upsert_contact", "add_note"]
+
+
+def test_lead_and_note_tools_queue_for_the_crm():
+    reset()
+    with stub_owner_messages():
+        lead = tool("save_lead")
+        assert lead("Rajan", "quote for a new drain")["ok"] is True
+        assert lead("Rajan", "Quote for a new drain")["ok"] is True   # same need: still one record
+        assert tool("save_note")("call me after 5")["ok"] is True
+    assert queue_count() == 2
+
+def test_booking_again_after_a_cancel_is_a_new_booking():
+    import session
+    reset()
+    taken = []
+    tools = all_tools()
+    orig = session.bookings.cancel
+    session.bookings.cancel = lambda *a, **k: {"ok": True, "code": "ZZ99ZZ", "start_utc": "2030-01-07T04:30Z"}
+    try:
+        with stub_booking(taken):
+            assert tools["book_appointment"]("2026-12-14T10:30", "Rajan")["ok"] is True
+            assert tools["cancel_booking"]("ZZ99ZZ")["ok"] is True
+            assert tools["book_appointment"]("2026-12-14T10:30", "Rajan")["ok"] is True
+    finally:
+        session.bookings.cancel = orig
+    assert len(taken) == 2            # the second booking really happened
+
+
+def test_reschedule_retires_the_old_code():
+    import session
+    reset()
+    state = new_state()
+    state["live"].add("AB12CD")
+    orig = session.bookings.reschedule
+    session.bookings.reschedule = lambda *a, **k: {
+        "ok": True, "old_code": "AB12CD", "old_start_utc": "2030-01-07T04:30Z", "code": "EF34GH",
+        "when": "x", "caller_name": "Asha Rao", "service": "pipe repair"}
+    try:
+        move = tool("reschedule_booking", state)
+        move("AB12CD", "2030-01-07T11:00")              # staged
+        state["turn"] = 2
+        assert move("AB12CD", "2030-01-07T11:00")["ok"] is True
+    finally:
+        session.bookings.reschedule = orig
+    assert state["live"] == {"EF34GH"}
     
     
 
 if __name__ == "__main__":
-    test_duplicate_is_ignored()
-    test_retry_then_done()
-    test_gives_up()
-    test_permanent_error_is_not_retried()
-    test_bad_name_is_refused_before_booking()
-    test_real_name()
-    test_cancel_frees_the_slot()
+    # Runs every function whose name starts with test_, so a new test cannot be forgotten.
+    tests = [f for name, f in sorted(globals().items()) if name.startswith("test_") and callable(f)]
+    for t in tests:
+        t()
+        print("ok  ", t.__name__)
     reset()
-    print("all passed")
+    import glob
+    for f in glob.glob("test_*.db"):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    print(f"all {len(tests)} passed")

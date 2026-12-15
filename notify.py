@@ -103,3 +103,20 @@ def transfer_alert(tenant_id, reason, caller_phone, contact_phone=""):
             f"Caller asked to speak to you now\n"
             f"Reason: {_clean(reason, 150) or 'not given'}\n"
             f"Phone: {_who(caller_phone, contact_phone)}")}
+
+
+def change_alert(tenant_id, kind, old_start, old_code, caller_phone, contact_phone="",
+                 new_start="", new_code="", caller_name=""):
+    """Tell the owner a booking was moved or cancelled. kind: 'moved' or 'cancelled'. Times are local ISO."""
+    cfg = tc.load_tenant(tenant_id)
+    n = cfg.get("notify") or {}
+    if not n.get("owner_to"):
+        return {}
+    lines = [f"Booking {kind} at {cfg['business_name']}"]
+    if caller_name:
+        lines.append(f"Name: {_clean(caller_name, 60)}")
+    lines.append(f"Was: {_when(old_start)} (code {old_code})")
+    if kind == "moved":
+        lines.append(f"Now: {_when(new_start)} (code {new_code})")
+    lines.append(f"Phone: {_who(caller_phone, contact_phone)}")
+    return {"owner": send(n.get("owner_channel", "outbox"), n["owner_to"], "\n".join(lines))}

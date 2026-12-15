@@ -88,7 +88,39 @@ def cancel(tenant_id, code, phone, now=None):
         if cur.rowcount != 1:
             return {"ok": False, "error": "booking_not_found"}
     return {"ok": True, "code": code, "start_utc": row[0]}
-        
+
+
+def reschedule(tenant_id, cfg, code, phone, new_slot_local_iso, now=None):
+    code = (code or "").strip().upper()
+    if not phone:
+        return {"ok": False, "error": "booking_not_found"}
+    tz = ZoneInfo(cfg["timezone"])
+    try:
+        want = datetime.fromisoformat(new_slot_local_iso).replace(tzinfo=tz)
+    except ValueError:
+        return {"ok": False, "error": "bad_time_format"}
+    if want not in free_slots(tenant_id, cfg, want.date(), now):
+        return {"ok": False, "error": "slot_not_available"}
+    now_utc = _utc(now or datetime.now(ZoneInfo("UTC")))
+    new_code = secrets.token_hex(3).upper()
+    try:
+        with db() as c:   # one transaction: old booking cancelled and new one made, or neither
+            old = c.execute(
+                "SELECT start_utc, caller_name, service, notes FROM bookings WHERE tenant_id=? AND code=?"
+                " AND caller_phone=? AND status='booked' AND start_utc > ?",
+                (tenant_id, code, phone, now_utc)).fetchone()
+            if old is None:
+                return {"ok": False, "error": "booking_not_found"}
+            c.execute("UPDATE bookings SET status='cancelled' WHERE tenant_id=? AND code=? AND status='booked'",
+                      (tenant_id, code))
+            c.execute("INSERT INTO bookings(tenant_id,start_utc,caller_name,caller_phone,service,notes,code)"
+                      " VALUES (?,?,?,?,?,?,?)",
+                      (tenant_id, _utc(want), old[1], phone, old[2], old[3], new_code))
+    except sqlite3.IntegrityError:
+        return {"ok": False, "error": "slot_not_available"}
+    return {"ok": True, "old_code": code, "old_start_utc": old[0], "code": new_code,
+            "when": want.strftime("%a %d %b, %I:%M %p"), "caller_name": old[1], "service": old[2]}
+
 
 # ---------- notes ----------
 MAX_NOTES_PER_CALL = 10

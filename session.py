@@ -1,16 +1,12 @@
 """One Session per call. Holds the conversation (via the SDK chat object),
 the tenant, the tools and the call log. agent.py builds it and calls turn()."""
-import os
-import datetime as dt
+import os, re, logging, datetime as dt
+from datetime import datetime
 from zoneinfo import ZoneInfo
 from google.genai import types
-import logging
-import bookings
-import notify
-import rag_pipeline as rag
-import tenant_config as tc
+import bookings, notify, rag_pipeline as rag, tenant_config as tc
 from calllog import CallLog, summarize
-from crm.producer import enqueue_booking, enqueue_cancel
+from crm.producer import enqueue_booking, enqueue_cancel, enqueue_lead, enqueue_note, enqueue_summary
 
 _log = logging.getLogger("voicedesk.session")
 
@@ -21,19 +17,20 @@ BASE_PROMPT = (
     "If the context does not contain the answer, say you don't know and offer to take a message. "
     "To book an appointment: ask for the caller's name, what they need help with (pass it as service) "
     "and their preferred day, call check_availability, offer two or three of the returned times, and let "
-    "the caller choose. As soon as you have the time and the name, call book_appointment right away, "
-    "without asking the caller to confirm first. "
+    "the caller choose. As soon as you have the time, the name and what they need help with, call "
+    "book_appointment right away, without asking the caller to confirm first. "
     "If book_appointment returns confirm_required, say the weekday, month name, date, time and name back "
     "to the caller once, ask whether to book it, and wait. If they clearly agree, in any language, call "
     "book_appointment again with exactly the same details. If they change something, use the new details. "
     "A reply counts as agreement only if it clearly says yes, in any language (for example yes, ok, haan, "
     "theek hai, ji, bilkul, kar do). Hesitation or filler such as hmm, uh, maybe, let me think, or a "
     "question is not agreement: ask again. "
+    "If the caller says yes to a list of times without choosing one, ask which time they want. "
     "Never say a time is free unless check_availability returned it. If the caller names a time, call "
+    "Offer only times that appear exactly in the free list, and check each one against it before you say it. "
     "check_availability for that day before you offer it. If book_appointment fails for any other reason, "
     "say the time cannot be booked and offer the times check_availability returned. "
     "When the booking succeeds, read out the confirmation code. "
-    "Offer only times that appear exactly in the free list, and check each one against it before you say it. "
     "When you say a date aloud, use the weekday and month name, never numbers like 2026-12-15. "
     "Never invent times, codes or availability; only use what the tools return. "
     "If the caller leaves a message, asks for a callback, or gives a detail the owner should know "
@@ -50,9 +47,18 @@ BASE_PROMPT = (
     "then call the tool again with it. "
     "If a tool returns the error name_required, ask the caller for their name, then call the tool again. "
     "Say a confirmation message was sent only if the booking result has confirmation_sent true. "
-    "To cancel a booking, ask for the confirmation code, check that the caller wants to cancel it, "
-    "then call cancel_booking. Say it is cancelled only if the tool returns ok. "
-    "If it returns booking_not_found, say you could not find a booking with that code, and never say why. "
+    "To cancel a booking, ask for the confirmation code and call cancel_booking. If it returns "
+    "confirm_required, ask the caller to confirm they want to cancel the booking with that code, wait, and "
+    "only if they clearly agree call cancel_booking again with the same code. Say it is cancelled only if "
+    "the tool returns ok. If it returns booking_not_found, say you could not find a booking with that code, "
+    "and never say why. "
+    "To move a booking to another time, ask for the confirmation code and the new time, call "
+    "check_availability for that day, then call reschedule_booking. Never cancel and book again to move a "
+    "booking. If it returns confirm_required, say the weekday, month name, date and new time back, ask "
+    "whether to move it, and wait. If they clearly agree, call reschedule_booking again with exactly the "
+    "same details. If it returns slot_not_available, say the old booking is unchanged. "
+    "Never say a booking was made, moved or cancelled unless a tool returned ok in this same turn, and "
+    "read out the new confirmation code only from that result."
 )
 
 
@@ -76,6 +82,29 @@ def _real_name(caller_name=None):
         return False
     return True
 
+CODE_RE = re.compile(r"\b(?=[0-9A-F]*\d)[0-9A-F]{6}\b")
+CLAIM_FALLBACK = "Sorry, I could not confirm that. Let me check your booking again."
+CLAIM_FIX = ("System check: your last reply included a confirmation code that no tool returned. Do not say "
+             "anything was booked, moved or cancelled unless a tool returned ok. Tell the caller only what the "
+             "tools actually returned, and offer to check again.")
+
+
+def _bad_codes(reply, allowed, said_text):
+    """Codes in the reply that no tool issued (or issued earlier and still valid) and the caller never said."""
+    said = set(CODE_RE.findall((said_text or "").upper()))
+    return [c for c in CODE_RE.findall(reply or "") if c not in allowed and c not in said]
+
+def _local_iso(start_utc, tz):
+    d = datetime.fromisoformat(start_utc.replace("Z", "+00:00"))
+    return d.astimezone(ZoneInfo(tz)).strftime("%Y-%m-%dT%H:%M")
+
+def _safe_alert(log, fn, *args):
+    """An owner alert must never break or hide a booking change that already happened."""
+    try:
+        log.add("tool", "notify", result=fn(*args))
+    except Exception:
+        _log.exception("owner alert failed")
+
 def _should_fall_back(e):
     """Overload, rate limit or a model your key can't use: try the next model. Other errors are real bugs."""
     code = getattr(e, "code", None) or getattr(e, "status_code", None)
@@ -87,7 +116,33 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
     """tenant_id and caller_phone come from the server; the model never sees or sets them.
     save_note is always available; booking tools only when the tenant has a scheduling block."""
 
-    booked = {}   
+    booked = {}
+    
+    def _issue(code):      # a code the tools just handed out
+        if state is not None and code:
+            state["codes"].add(code)
+            state["live"].add(code)
+
+    def _retire(code):     # a code that no longer works; still fine to mention in the same turn
+        if state is not None and code:
+            state["codes"].add(code)
+            state["live"].discard(code)
+            
+    def _forget(code):      # drop cached bookings whose code no longer works
+        for k in [k for k, v in booked.items() if v.get("code") == code]:
+            del booked[k]
+            
+    def _needs_confirm(key):
+        """True (and stages key) unless the caller has spoken since the same key was staged."""
+        if state is None:
+            return False
+        staged = state["staged"]
+        if staged is None or staged["key"] != key or staged["turn"] >= state["turn"]:
+            state["staged"] = {"key": key, "turn": state["turn"]}
+            return True
+        state["staged"] = None
+        return False
+    
     def save_note(note: str, phone: str = "") -> dict:
         """Pass a short message to the business owner (a callback request, a detail to know). Not for booking details.
         phone only if the caller's number is not already known."""
@@ -99,7 +154,9 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
         out = bookings.add_note(tenant_id, log.id, note)
         log.add("tool", "save_note", args={"note": note}, result=out)
         if out.get("ok"):
-            log.add("tool", "notify", result=notify.note_alert(tenant_id, note, caller_phone, contact))
+            if contact:
+                enqueue_note(tenant_id, log.id, note, contact)
+            _safe_alert(log, notify.note_alert, tenant_id, note, caller_phone, contact)
         return out
     
     def save_lead(caller_name: str, need: str, address: str = "", callback_time: str = "",
@@ -118,8 +175,10 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
                 args={"caller_name": caller_name, "need": need, "address": address,
                       "callback_time": callback_time, "phone": phone}, result=out)
         if out.get("ok"):
-            log.add("tool", "notify", result=notify.lead_alert(
-                tenant_id, caller_name, need, address, callback_time, caller_phone, contact))
+            if contact:
+                enqueue_lead(tenant_id, log.id, caller_name, need, address, callback_time, contact)
+            _safe_alert(log, notify.lead_alert, tenant_id, caller_name, need, address,
+                        callback_time, caller_phone, contact)
         return out
     
     asked = {}                      # one request per call, so a repeat can't spam the owner
@@ -159,11 +218,15 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
     def book_appointment(start: str, caller_name: str, address: str = "", service: str = "",
                          phone: str = "", notes: str = "") -> dict:
         """Book one slot. start is YYYY-MM-DDTHH:MM. address is where the work is needed. phone only if the
-        caller's number is not already known. Call only after the caller confirmed the time and name."""
+        caller's number is not already known. The server asks the caller to confirm first: if it returns 
+        confirm_required, read the details back and call again after the caller agrees.."""
         key = (start, (caller_name or "").strip().lower())
         
         if key in booked:
+            log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name},
+                    result={**booked[key], "cached": True})
             return booked[key]
+        
         contact = _contact(caller_phone, phone)
         
         if require_phone and not contact:                       # refuse before taking the slot
@@ -179,14 +242,10 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name}, result=out)
             return out
         
-        if state is not None:
-            staged = state["staged"]
-            if staged is None or staged["key"] != key or staged["turn"] >= state["turn"]:
-                state["staged"] = {"key": key, "turn": state["turn"]}
-                out = {"ok": False, "error": "confirm_required"}
-                log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name}, result=out)
-                return out
-            state["staged"] = None
+        if _needs_confirm(key):
+            out = {"ok": False, "error": "confirm_required"}
+            log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name}, result=out)
+            return out
             
         out = bookings.book(tenant_id, sch, start, caller_name, contact, service, notes)
         
@@ -196,7 +255,8 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
         
         if out.get("ok"):
             if contact:
-                enqueue_booking(tenant_id, log.id, start, sch["timezone"], caller_name, contact, service, out["code"])
+                _issue(out["code"])
+                enqueue_booking(tenant_id, log.id, start, sch["timezone"], caller_name, contact, service, out["code"], )
             sent = notify.booking_alerts(tenant_id, out, start, caller_name, service,
                                          caller_phone, address, contact)
             log.add("tool", "notify", result=sent)
@@ -206,31 +266,71 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
         return out
     
     cancels= {"failed": 0}
-    
+
+
     def cancel_booking(code: str, phone: str = "") -> dict:
         """Cancel the caller's own booking. code is the confirmation code they were given.
-        phone only if the caller's number is not already known. Call only after the caller confirmed they want to cancel."""
-        contact= _contact(caller_phone, phone)
+        phone only if the caller's number is not already known."""
+        contact = _contact(caller_phone, phone)
         if not contact:
-            out= {"ok": False, "error": "phone_required"}
-        elif cancels["failed"]>=3:
-            out= {"ok": False, "error": "too_many_attempts"}
+            out = {"ok": False, "error": "phone_required"}
+        elif cancels["failed"] >= 3:
+            out = {"ok": False, "error": "too_many_attempts"}
+        elif _needs_confirm(("cancel", (code or "").strip().upper())):
+            out = {"ok": False, "error": "confirm_required"}
         else:
-            out= bookings.cancel(tenant_id, code, contact)
+            out = bookings.cancel(tenant_id, code, contact)
             if out.get("ok"):
-                enqueue_cancel(tenant_id, log.id, out['code'], out['start_utc'])
-            if not out.get("ok"):
-                cancels['failed'] += 1
+                _retire(out["code"])
+                _forget(out["code"])
+                enqueue_cancel(tenant_id, log.id, out["code"], out["start_utc"])
+                _safe_alert(log, notify.change_alert, tenant_id, "cancelled",
+                            _local_iso(out["start_utc"], sch["timezone"]), out["code"],
+                            caller_phone, contact)
+            else:
+                cancels["failed"] += 1
         log.add("tool", "cancel_booking", args={"code": code}, result=out)
         return out
 
-    return [save_note, save_lead, transfer_to_owner] + ([check_availability, book_appointment, cancel_booking] if sch else [])
+
+    def reschedule_booking(code: str, new_start: str, phone: str = "") -> dict:
+        """Move the caller's own booking to a new time. code is the confirmation code and new_start is the
+        new local time like 2026-12-15T12:30. Use this instead of cancelling and booking again."""
+        args = {"code": code, "new_start": new_start}
+        contact = _contact(caller_phone, phone)
+        if not contact:
+            out = {"ok": False, "error": "phone_required"}
+            log.add("tool", "reschedule_booking", args=args, result=out)
+            return out
+        
+        if _needs_confirm(("reschedule", (code or "").strip().upper(), new_start)):
+            out = {"ok": False, "error": "confirm_required"}
+            log.add("tool", "reschedule_booking", args=args, result=out)
+            return out
+        
+        out = bookings.reschedule(tenant_id, sch, code, contact, new_start)
+        if out.get("ok"):
+            _retire(out["old_code"])
+            _forget(out["old_code"])
+            _issue(out["code"])
+            enqueue_cancel(tenant_id, log.id, out["old_code"], out["old_start_utc"])
+            enqueue_booking(tenant_id, log.id, new_start, sch["timezone"],
+                            out["caller_name"], contact, out["service"], out["code"])
+            _safe_alert(log, notify.change_alert, tenant_id, "moved",
+                        _local_iso(out["old_start_utc"], sch["timezone"]), out["old_code"],
+                        caller_phone, contact, new_start, out["code"], out["caller_name"])
+        log.add("tool", "reschedule_booking", args=args, result=out)
+        return out
+
+    return [save_note, save_lead, transfer_to_owner] + ([check_availability, book_appointment, cancel_booking, reschedule_booking] if sch else [])
 
 
 class Session:
     def __init__(self, tenant_id, client, model, voice=False, caller_phone=None, transfer=None):
         self.tenant_id, self.client, self.model = tenant_id, client, model
-        self.state = {"turn":0, "staged":None}
+        self.caller_phone = caller_phone
+        self.state = {"turn": 0, "staged": None, "codes": set(), "live": set()}
+        self._said = ""
         self.cfg = tc.load_tenant(tenant_id)
         self.log = CallLog(tenant_id)
         sch = self.cfg.get("scheduling")
@@ -239,7 +339,9 @@ class Session:
             now = dt.datetime.now(ZoneInfo(sch["timezone"]))
             system += f" Today is {now:%A %Y-%m-%d %H:%M} ({sch['timezone']})."
             if sch.get("ask_address", True):
-                system += " Also ask for the address where the work is needed and pass it as address."
+                system += (" Also ask for the address where the work is needed and pass it as address."
+                           " Do not call save_lead until you have the caller's name, what they need and the"
+                           " address; if they skip the address, ask once more.")
         require_phone = self.cfg.get("require_phone", True)
         system += (" The caller's phone number is already known from caller ID, so never ask for it."
                    if caller_phone else
@@ -268,6 +370,8 @@ class Session:
         ctx = "\n\n".join(h["text"] for h in hits) or "(nothing relevant found)"
         self.log.add("caller", question)
         self.state["turn"] +=1
+        self.state["codes"].clear()
+        self._said += " " + question
         msg = f"<context>\n{ctx}\n</context>\n\nCaller: {question}"
         if voice:
             msg += f"\n\n{VOICE_RULES.strip()}"
@@ -284,6 +388,18 @@ class Session:
                 self.model_idx += 1                      # stays on the new model for the rest of the call
                 self.chat = self.client.chats.create(model=self.models[self.model_idx],
                                                      config=self._config, history=before)
+        def _bad():
+            return _bad_codes(reply, self.state["live"] | self.state["codes"], self._said + " " + ctx)
+
+        if _bad():
+            self.log.add("guard", "unverified_code", codes=_bad(), reply=reply)
+            try:
+                reply = self.chat.send_message(CLAIM_FIX).text
+            except Exception:
+                reply = CLAIM_FALLBACK
+            if _bad():
+                reply = CLAIM_FALLBACK
+                
         self.log.add("agent", reply, sources=[h["source"] for h in hits])
         return reply, hits
 
@@ -303,4 +419,7 @@ class Session:
         else:
             raise err
         self.log.path.with_suffix(".summary.txt").write_text(text, encoding="utf-8")
+        contact = _contact(self.caller_phone, "")
+        if contact and text and text != "(empty call)":
+            enqueue_summary(self.tenant_id, self.log.id, text, contact)
         return text
