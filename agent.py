@@ -1,17 +1,26 @@
-import os, sys, logging, time
+import asyncio, logging, os, queue, sys, threading, time
+
 from dotenv import load_dotenv
+load_dotenv()                      # first, so every module below sees the .env values
+
+import numpy as np
 from google import genai
+from google.genai import types
 import rag_pipeline as rag
 import tenant_config as tc
 from tts import tts_llm
 from stt import stt_llm
-from session import Session
+from session import Session, LiveSession
 import crm
 
-load_dotenv()
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 MODEL = "gemini-3.1-flash-lite"   # verify
 log = logging.getLogger("voicedesk.agent")
+
+USAGE = ('usage: python agent.py <tenant id | phone number | business name> [caller number] [--live | --type]\n'
+         '  (no flag)  type or give a .wav file\n'
+         '  --live     live voice on your microphone and speaker (use headphones)\n'
+         '  --type     live model, but you type instead of speaking')
 
 
 def voice_answer(session, audio_path, out_path="reply.wav"):
@@ -24,33 +33,244 @@ def voice_answer(session, audio_path, out_path="reply.wav"):
     return question, reply, hits
 
 
+def prepare(tenant_arg, caller_arg=None):
+    """Resolve the tenant, read the caller number, ingest the documents and refuse an empty index.
+    Returns (tenant_id, caller). live_eval.py uses it too."""
+    try:
+        tenant_id = tc.resolve_tenant(tenant_arg)
+    except ValueError as e:
+        sys.exit(str(e))
+    if not tenant_id:
+        sys.exit(f"no tenant matches {tenant_arg!r}")
+    try:
+        caller = tc.to_e164(caller_arg) if caller_arg else None
+    except ValueError as e:
+        sys.exit(str(e))
+    log.info("resolved %r -> %s", tenant_arg, tenant_id)
+
+    result = rag.ingest_tenant(tenant_id, only_verified=False)  # skips unchanged files
+    print(result)
+    log.info("ingest tenant=%s %s", tenant_id, result)
+    kb_files = [f for _, _, fs in os.walk(os.path.join(rag.KB_DIR, tenant_id))
+                for f in fs if f.endswith(".md")]
+    chunks = rag._col(tenant_id).count()
+    if kb_files and chunks == 0:
+        log.error("tenant %s has %d kb files but nothing indexed", tenant_id, len(kb_files))
+        raise SystemExit(f"Nothing indexed for {tenant_id}. Delete vector_store\\manifest_{tenant_id}.json and run again.")
+    if chunks == 0:
+        log.warning("tenant %s has no documents, answers will have no context", tenant_id)
+    if "error" in result:
+        sys.exit(1)
+    return tenant_id, caller
+
+
+def hang_up(session):
+    """At the end of every call: the summary for the owner, then the CRM sync."""
+    try:
+        print(session.close() or "")
+    except Exception:
+        log.exception("summary failed")
+    try:
+        crm.flush()
+    except Exception:
+        log.exception("crm flush failed")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Live voice. LiveSession (session.py) holds the prompt, tools, confirmation gate, guards and call log.
+# These functions only move audio: microphone and speaker, or typed text.
+
+IN_RATE, OUT_RATE = 16000, 24000
+BLOCK = IN_RATE // 10                       # 100 ms of microphone audio per chunk
+MIME = f"audio/pcm;rate={IN_RATE}"
+SPEECH_RMS = 500                            # microphone level that counts as speech (16-bit samples); raise it in a noisy room
+
+
+class Speaker:
+    """Plays the model's 24 kHz audio from a queue, and can drop what has not played yet (barge-in)."""
+
+    def __init__(self):
+        import sounddevice as sd
+        self.q, self.play_end = queue.Queue(), 0.0
+        self.stream = sd.RawOutputStream(samplerate=OUT_RATE, channels=1, dtype="int16")
+        self.stream.start()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            self.stream.write(self.q.get())
+
+    def add(self, data):
+        self.play_end = max(time.time(), self.play_end) + len(data) / (2 * OUT_RATE)
+        self.q.put(data)
+
+    def flush(self):
+        try:
+            while True:
+                self.q.get_nowait()
+        except queue.Empty:
+            pass
+        self.play_end = time.time()
+
+    def playing(self):
+        return time.time() < self.play_end + 0.3
+
+
+class Talk:
+    """Watches the microphone level to count caller utterances for the confirmation gate. It ignores sound
+    while the bot is playing, so the bot's own voice can never count as the caller saying yes."""
+
+    def __init__(self, call, playing):
+        self.call, self.playing = call, playing
+        self.loud = self.quiet = 0
+        self.counted, self.awaiting, self.last_loud = False, False, 0.0
+
+    def feed(self, pcm, now):
+        x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
+        if rms >= SPEECH_RMS:
+            self.loud, self.quiet, self.last_loud = self.loud + 1, 0, now
+            if self.loud >= 3 and not self.counted and not self.playing():      # 300 ms of speech
+                self.counted, self.awaiting = True, True
+                self.call.new_caller_turn()
+        else:
+            self.quiet += 1
+            if self.counted and self.quiet >= 7:                                 # 700 ms of quiet
+                self.counted = False
+                self.loud = 0
+            elif not self.counted and self.quiet >= 3:
+                self.loud = 0
+
+
+def _greeting_text(call):
+    greeting = call.cfg["greeting"].format(business_name=call.cfg["business_name"])
+    return f"The caller has just connected. Say this greeting, word for word, and nothing else: {greeting}"
+
+
+async def run_live(call):
+    import sounddevice as sd
+    loop = asyncio.get_running_loop()
+    mic_q = asyncio.Queue()
+    speaker = Speaker()
+    talk = Talk(call, speaker.playing)
+
+    def on_mic(indata, frames, t, status):
+        loop.call_soon_threadsafe(mic_q.put_nowait, bytes(indata))
+
+    def on_audio(data):
+        if talk.awaiting:                                                       # first sound of the answer
+            ms = (time.time() - talk.last_loud) * 1000
+            talk.awaiting = False
+            call.log.add("metric", "first_audio_ms", ms=round(ms))
+            print(f"  [first audio {ms:.0f} ms after you stopped talking]")
+        speaker.add(data)
+
+    async with client.aio.live.connect(model=call.live_model, config=call.live_config) as session:
+        mic = sd.RawInputStream(samplerate=IN_RATE, channels=1, dtype="int16", blocksize=BLOCK, callback=on_mic)
+        mic.start()
+
+        async def send_mic():
+            while True:
+                data = await mic_q.get()
+                talk.feed(data, time.time())
+                await session.send_realtime_input(audio=types.Blob(data=data, mime_type=MIME))
+
+        async def receive():
+            while True:
+                async for msg in session.receive():
+                    await call.handle(session, msg, on_audio=on_audio, on_interrupt=speaker.flush)
+
+        try:
+            await session.send_realtime_input(text=_greeting_text(call))
+        except Exception as e:
+            print(f"(greeting not sent: {e}; speak first)")
+        print("Listening. Speak now. Ctrl+C to hang up.\n")
+        tasks = [asyncio.create_task(send_mic()), asyncio.create_task(receive())]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for t in tasks:
+                t.cancel()
+            mic.stop()
+            mic.close()
+
+
+async def run_typed(call):
+    """No microphone or speaker: you type the caller's words. Tools, search, the confirmation gate and the
+    guards all run for real; the answer shows as text. For testing in a noisy place."""
+    loop = asyncio.get_running_loop()
+    sent = {"t": None}
+
+    def on_audio(data):                                         # the audio is not played in this mode
+        if sent["t"]:
+            ms = (time.time() - sent["t"]) * 1000
+            sent["t"] = None
+            call.log.add("metric", "first_audio_ms", ms=round(ms))
+            print(f"  [first audio {ms:.0f} ms after you pressed Enter]")
+
+    async with client.aio.live.connect(model=call.live_model, config=call.live_config) as session:
+        async def receive():
+            while True:
+                async for msg in session.receive():
+                    await call.handle(session, msg, on_audio=on_audio)
+
+        rx = asyncio.create_task(receive())
+        rx.add_done_callback(lambda t: t.cancelled() or print(f"  [connection ended: {t.exception()!r}]"))
+        await session.send_realtime_input(text=_greeting_text(call))
+        print("Type what the caller says. exit to hang up.\n")
+        try:
+            while not rx.done():
+                line = (await loop.run_in_executor(None, input, "You: ")).strip()
+                if line.lower() in ("exit", "quit"):
+                    break
+                if not line:
+                    continue
+                call.heard = line
+                call.flush_heard()                              # logs it as the caller's words
+                call.new_caller_turn()                          # the confirmation gate counts this as a turn
+                sent["t"] = time.time()
+                await session.send_realtime_input(text=line)
+        finally:
+            rx.cancel()
+
+
+def live_call(tenant_id, caller=None, typed=False):
+    """One live call, until hang-up (Ctrl+C, or exit when typing)."""
+    call = LiveSession(tenant_id, client, MODEL, caller_phone=caller)
+    print(f"model={call.live_model}  tenant={tenant_id}  tools={', '.join(call.tools)}")
+    try:
+        asyncio.run(run_typed(call) if typed else run_live(call))
+    except (KeyboardInterrupt, EOFError):
+        pass
+    except Exception as e:
+        print(f"call ended: {type(e).__name__}: {e}")
+        log.exception("live call failed")
+    finally:
+        print("\nHanging up...")
+        hang_up(call)
+
+
 if __name__ == "__main__":
     logging.basicConfig(filename="voicedesk.log", level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    
-    
-    if len(sys.argv) not in (2, 3):
-        sys.exit('usage: python agent.py <tenant id | phone number | business name> [caller number]')
-    TENANT_ID = tc.resolve_tenant(sys.argv[1])
-    if not TENANT_ID:
-        sys.exit(f"no tenant matches {sys.argv[1]!r}")
-    try:
-        caller = tc.to_e164(sys.argv[2]) if len(sys.argv) == 3 else None
-    except ValueError as e:
-        sys.exit(str(e))
-        
+
+    typed = "--type" in sys.argv
+    live = "--live" in sys.argv or typed
+    args = [a for a in sys.argv[1:] if a not in ("--live", "--type")]
+    if len(args) not in (1, 2):
+        sys.exit(USAGE)
+    TENANT_ID, caller = prepare(args[0], args[1] if len(args) == 2 else None)
+
+    if live:
+        live_call(TENANT_ID, caller, typed=typed)
+        sys.exit(0)
+
     cfg = tc.load_tenant(TENANT_ID)
-    log.info("resolved %r -> %s", sys.argv[1], TENANT_ID)
     print(cfg["greeting"].format(business_name=cfg["business_name"]))
-    
-    result= rag.ingest_tenant(TENANT_ID, only_verified=False)  # skips unchanged files
-    print(result)
-    log.info("ingest tenant=%s %s", TENANT_ID, result)
-    if "error" in result:
-        sys.exit(1)
     print("\nType exit/quit to exit.\n")
-    session= Session(TENANT_ID, client, MODEL, caller_phone=caller)
+
+    session = Session(TENANT_ID, client, MODEL, caller_phone=caller)
     try:
         while True:
             q = input("You: ").strip()
@@ -78,11 +298,4 @@ if __name__ == "__main__":
             print(f"Response: {reply}")
             log.info("Sources: %s", ", ".join(sorted({h["source"] for h in hits})) or "none")
     finally:
-        try:
-            print(session.close() or "")
-        except Exception:
-            log.exception("summary failed")
-        try:
-            crm.flush()
-        except Exception:
-            log.exception("crm flush failed")
+        hang_up(session)

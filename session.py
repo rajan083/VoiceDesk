@@ -1,6 +1,6 @@
 """One Session per call. Holds the conversation (via the SDK chat object),
 the tenant, the tools and the call log. agent.py builds it and calls turn()."""
-import os, re, logging, datetime as dt
+import asyncio, inspect, json, os, re, time, logging, datetime as dt
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from google.genai import types
@@ -335,6 +335,10 @@ class Session:
         self.log = CallLog(tenant_id)
         sch = self.cfg.get("scheduling")
         system = BASE_PROMPT.format(business=self.cfg["business_name"])
+        desc = (self.cfg.get("description") or "").strip()
+        if desc:
+            system += ("\nAbout the business: " + desc +
+                       "\nYou may use this to answer general questions about what the business does.")
         if sch:
             now = dt.datetime.now(ZoneInfo(sch["timezone"]))
             system += f" Today is {now:%A %Y-%m-%d %H:%M} ({sch['timezone']})."
@@ -423,3 +427,197 @@ class Session:
         if contact and text and text != "(empty call)":
             enqueue_summary(self.tenant_id, self.log.id, text, contact)
         return text
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Live voice (Gemini Live API). The model hears and speaks directly, so a reply cannot be rewritten before the
+# caller hears it. The protection is therefore in the tools (the confirmation gate above) and in the checks
+# below, which can only log and warn. agent.py supplies the audio: microphone and speaker, or typed text.
+
+LIVE_RULES = (
+    " This is a live voice call and there is no <context> block: wherever the rules above mention the context, "
+    "use what search_documents returns instead. For ANY question about the business (what it does, services, "
+    "prices, opening hours, locations, how its product works), first call search_documents with the caller's "
+    "question, then answer using only the passages it returns. Never answer such a question from memory or a "
+    "guess, and never say that you are searching. If it returns nothing relevant, say you don't know and offer "
+    "to take a message. Never state a time, price, hour or number unless it came from a tool result in this "
+    "turn or from the caller. Reply in the caller's language (English, Hindi or Hinglish), in one or two short "
+    "sentences."
+)
+SPOKEN_CLAIM_RE = re.compile(r"\b(booked|scheduled|cancel+ed|rescheduled)\b|book kar di|cancel kar di|"
+                             r"reschedule kar di", re.I)
+BOOKING_TOOLS = {"book_appointment", "reschedule_booking", "cancel_booking"}
+_MONTHS = ("January|February|March|April|May|June|July|August|September|October|November|December")
+_DATE_RE = re.compile(rf"\b(?:{_MONTHS})\s+\d{{1,2}}(?:st|nd|rd|th)?\b|"
+                      rf"\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{_MONTHS})\b", re.I)
+
+
+def declare(fn):
+    """A Gemini function declaration from a tool function (all of the tools take string arguments)."""
+    params = inspect.signature(fn).parameters
+    schema = {"type": "OBJECT", "properties": {n: {"type": "STRING"} for n in params}}
+    required = [n for n, p in params.items() if p.default is inspect.Parameter.empty]
+    if required:
+        schema["required"] = required
+    return {"name": fn.__name__, "description": " ".join((fn.__doc__ or "").split()), "parameters": schema}
+
+
+def unsourced_numbers(said, have):
+    """Numbers that were spoken but appear nowhere in `have` (prompt, caller speech, passages, tool results).
+    Dates with a month name are skipped (the model works out "tomorrow"; the booking tools check the slot) and
+    so are confirmation codes (checked separately)."""
+    ok = {str(int(n)) for n in re.findall(r"\d+", have)}
+    for hour in re.findall(r"\b(\d{1,2}):\d{2}", have):          # a 17:00 slot may be said as 5 PM
+        ok.add(str(int(hour) % 12 or 12))
+    ok |= {str(int(n) - 12) for n in ok if 13 <= int(n) <= 23}       # "8 to 17" may be said as "8 to 5"
+    said = _DATE_RE.sub(" ", CODE_RE.sub(" ", said)).replace(":00", "")      # "11:00 AM" is just 11
+    return sorted({str(int(n)) for n in re.findall(r"\d+", said)} - ok, key=int)
+
+
+class LiveSession(Session):
+    """One live call. Reuses everything Session builds: prompt, tools, gate state, call log, summary."""
+
+    def __init__(self, tenant_id, client, model, caller_phone=None, only=None):
+        super().__init__(tenant_id, client, model, voice=True, caller_phone=caller_phone)
+        self.live_model = os.environ.get("LIVE_MODEL", "gemini-3.8-live")
+        self.heard = self.said = self.caller_said = self.ctx_seen = ""
+        self.turn_tools, self.turn_ok, self.turn_results, self.turn_sources = [], set(), [], []
+        self.hits_seen, self.last_turn, self._tasks, self.first_audio = [], {}, [], None
+        self.all_tools = []                          # every tool the model called during the call
+
+        def search_documents(query: str) -> dict:
+            """Search this business's documents. Call it for every question about the business: what it does,
+            services, prices, opening hours, locations, how its product works. query is the caller's question."""
+            hits = self._retrieve(query)
+            self.hits_seen.extend(hits)
+            self.turn_sources.extend(h["source"] for h in hits)
+            self.ctx_seen += " " + " ".join(h["text"] for h in hits)
+            self.log.add("tool", "search_documents", args={"query": query},
+                         result={"hits": [[h["source"], h["tier"], round(h["score"], 2)] for h in hits]})
+            if not hits:
+                return {"ok": True, "passages": [],
+                        "note": "nothing relevant found: say you don't know and offer to take a message"}
+            return {"ok": True, "passages": [h["text"] for h in hits]}
+
+        self.tools = {fn.__name__: fn for fn in self._config.tools}
+        self.tools["search_documents"] = search_documents
+        if only:
+            self.tools = {k: v for k, v in self.tools.items() if k in only}
+        docs_lang = self.cfg.get("docs_language", "English")      # the language of this tenant's documents
+        self.prompt = (self._config.system_instruction + LIVE_RULES +
+                       f" Always write the search_documents query in {docs_lang}, translating the caller's "
+                       f"question if needed, but answer in the caller's language.")
+        self.live_config = {
+            "response_modalities": ["AUDIO"],
+            "input_audio_transcription": {},
+            "output_audio_transcription": {},
+            "system_instruction": self.prompt,
+            "tools": [{"function_declarations": [declare(f) for f in self.tools.values()]}],
+        }
+
+    def new_caller_turn(self):
+        """The caller started speaking (or typed a line). The confirmation gate counts these, so a booking can
+        only go through after the caller really said something since the read-back."""
+        self.state["turn"] += 1
+        self.state["codes"].clear()
+
+    def flush_heard(self):
+        text = self.heard.strip()
+        self.heard = ""
+        if text:
+            self.log.add("caller", text)
+            self.caller_said += " " + text
+            print(f"Caller: {text}")
+
+    def end_turn(self, interrupted=False):
+        self.flush_heard()
+        said = self.said.strip()
+        if not said and not interrupted:
+            return []        # the server also ends a turn when the model calls a tool; the real answer follows
+        guards = []
+        if said:
+            self.log.add("agent", said, sources=self.turn_sources, interrupted=interrupted)
+            guards = self._live_guards(said)
+            for kind, data in guards:
+                self.log.add("guard", kind, **data)
+                print(f"  [guard] {kind}: {data}")
+            print(f"Agent: {said}")
+        self.last_turn = {"said": said, "tools": list(self.turn_tools), "sources": list(self.turn_sources),
+                          "guards": [k for k, _ in guards], "interrupted": interrupted}
+        self.said, self.first_audio = "", None
+        self.turn_tools, self.turn_ok, self.turn_results, self.turn_sources = [], set(), [], []
+        return guards
+
+    def _live_guards(self, said):
+        """Checks on what was already spoken. They can only log and warn: audio cannot be taken back."""
+        out = []
+        bad = _bad_codes(said, self.state["live"] | self.state["codes"], self.caller_said + " " + self.ctx_seen)
+        if bad:
+            out.append(("unverified_code", {"codes": bad, "reply": said}))
+        if SPOKEN_CLAIM_RE.search(said) and not (self.turn_ok & BOOKING_TOOLS):
+            out.append(("claim_without_tool", {"reply": said, "tools": list(self.turn_tools)}))
+        have = " ".join([self.prompt, self.caller_said, self.ctx_seen, *self.turn_results])
+        nums = unsourced_numbers(said, have)
+        if nums:
+            out.append(("unsourced_number", {"numbers": nums, "reply": said, "tools": list(self.turn_tools)}))
+        return out
+
+    async def handle(self, session, msg, on_audio=None, on_interrupt=None):
+        """Process one server message. Returns True when the model's turn is complete."""
+        if getattr(msg, "go_away", None):
+            print("  [the server will close this session soon]")
+        if msg.tool_call and msg.tool_call.function_calls:
+            self.flush_heard()
+            self._tasks = [t for t in self._tasks if not t.done()]
+            for fc in msg.tool_call.function_calls:
+                self._tasks.append(asyncio.create_task(self._answer_tool(session, fc)))
+        sc = msg.server_content
+        if sc is None:
+            return False
+        if sc.input_transcription and sc.input_transcription.text:
+            self.heard += sc.input_transcription.text
+        if sc.output_transcription and sc.output_transcription.text:
+            self.flush_heard()
+            self.said += sc.output_transcription.text
+        if sc.model_turn:
+            for part in sc.model_turn.parts or []:
+                if part.inline_data and part.inline_data.data:
+                    self.flush_heard()
+                    if self.first_audio is None:
+                        self.first_audio = time.time()
+                    if on_audio:
+                        on_audio(part.inline_data.data)
+        if sc.interrupted:
+            if on_interrupt:
+                on_interrupt()
+            self.end_turn(interrupted=True)
+            return False
+        if sc.turn_complete:
+            self.end_turn()
+            return True
+        return False
+
+    async def _answer_tool(self, session, fc):
+        name, args = fc.name, {k: ("" if v is None else str(v)) for k, v in (fc.args or {}).items()}
+        fn = self.tools.get(name)
+        if fn is None:
+            out = {"ok": False, "error": "unknown_tool"}
+        else:
+            try:
+                out = await asyncio.to_thread(fn, **args)           # the tools use sqlite and the network
+            except TypeError:
+                _log.exception("bad arguments for %s: %r", name, args)
+                out = {"ok": False, "error": "bad_arguments"}
+            except Exception:
+                _log.exception("tool %s failed", name)
+                out = {"ok": False, "error": "tool_failed"}
+        self.turn_tools.append(name)
+        self.all_tools.append(name)
+        if isinstance(out, dict) and out.get("ok") is True:
+            self.turn_ok.add(name)
+        self.turn_results.append(json.dumps(out, ensure_ascii=False, default=str))
+        try:
+            await session.send_tool_response(
+                function_responses=[types.FunctionResponse(id=fc.id, name=name, response=out)])
+        except Exception as e:                       # the caller hung up while the tool was running
+            _log.warning("could not send the result of %s: %s", name, type(e).__name__)

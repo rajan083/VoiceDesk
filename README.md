@@ -13,7 +13,7 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 > Each section is marked `[built]`, `[partial]` or `[planned]`. Update the markers as the project changes, and
 > don't describe a planned part as working.
 > Last updated 2026-12-15 from the working tree (no commit hash recorded). Run the tests with
-> `python test_crm.py`; it prints `all 27 passed`. They cover the CRM queue, the worker, the booking name check,
+> `python test_crm.py`; it prints `all 31 passed`. They cover the CRM queue, the worker, the booking name check,
 > the confirmation gate, cancelling, rescheduling, the claim check and the owner alerts. The knowledge pipeline,
 > retrieval and model fallback have no automated tests, and the model's own behavior is only checked by hand.
 
@@ -49,8 +49,8 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Real CRM backend | [planned] | Waiting for database access and a sample record of each type; the target system is not decided |
 | Reconciliation between `bookings` and the CRM | [partial] | `crm_admin.py reconcile` compares `bookings` with the queue and queues what is missing. It cannot compare with the CRM itself until a real backend can read from it, and nothing runs it automatically |
 | Review gate (`verified: true`) | [partial] | Implemented, but `agent.py` ingests with `only_verified=False` |
-| Retrieval tuning and evaluation set | [planned] | `min_score` is a per-tenant setting, not yet measured |
-| Automated tests (`test_crm.py`) | [partial] | 27 tests: CRM queue and worker, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads and notes. Nothing yet for retrieval, model fallback or Telegram, and the model itself is only tested by hand |
+| Retrieval tuning and evaluation set | [built] | `eval_draft.py` drafts questions (English and Hinglish) from kb pages, `eval_run.py` reports the right-page rate and a `min_score` table with off-topic questions. Measured once on the 115-page tenant: 96% in the top 5, `min_score` 0.25. Small sample (24 questions) |
+| Automated tests (`test_crm.py`) | [partial] | 31 tests: CRM queue and worker, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads and notes, reconcile, tenant names and phone numbers. Nothing yet for retrieval, model fallback or Telegram, and the model itself is only tested by hand |
 | Injection test suite | [planned] | |
 | Live microphone, streaming, barge-in | [planned] | |
 | Web chat server and telephony | [planned] | |
@@ -99,6 +99,8 @@ VoiceDesk/
   session.py            one Session per call: prompt, tools, retrieval, model fallback, call log, summary
   bookings.py           availability, bookings, cancelling, rescheduling and notes in SQLite (voicedesk.db)
   crm_admin.py          queue status, requeue of dead jobs, reconcile of bookings that never reached the queue
+  eval_draft.py         drafts retrieval test questions per tenant into eval/<tenant>.jsonl
+  eval_run.py           retrieval report: right page in top 5, min_score table, misses
   crm/                  CRM sync: queue, worker and backends (see "CRM sync")
     __init__.py           public functions: enqueue_booking, enqueue_cancel, flush
     base.py               RetryableError and PermanentError
@@ -229,7 +231,7 @@ A tenant without a `scheduling` block shows no bookings. To summarize an old cal
 python test_crm.py
 ```
 
-It runs every function whose name starts with `test_`, prints `all 27 passed`, and uses its own throwaway files
+It runs every function whose name starts with `test_`, prints `all 31 passed`, and uses its own throwaway files
 (`test_crm.db`, `test_crm_stub.jsonl`, `test_cancel.db`, `test_resched*.db`). It refuses to run against
 `voicedesk.db`.
 
@@ -277,7 +279,8 @@ skips bookings without a phone number, as the booking tools do. It does not read
   "greeting": "Thank you for calling {business_name}. How can I help?",
   "phone_numbers": [],
   "owner": {"notify_telegram_chat_id": null, "transfer_number": null},
-  "retrieval": {"top_k": 5, "min_score": 0.20}
+  "retrieval": {"top_k": 5, "min_score": 0.25},
+  "description": "One sentence on what the business does (added to the prompt)"
 }
 ```
 
@@ -302,7 +305,9 @@ A tenant that takes bookings and sends alerts also has:
 }
 ```
 
-- Phone numbers must be in +E.164 form, and one number can belong to only one tenant.
+- Phone numbers must be in +E.164 form, and one number can belong to only one tenant. Business names must be unique
+  (ignoring case): `new` refuses a duplicate, and a name that matches several tenants is refused with the ids listed
+  instead of guessing. Use the tenant id then.
 - `require_phone` is read with a default of `true`. When it is on, `book_appointment`, `save_note`, `save_lead`
   and a call-me request refuse to run without a number, and `notify.py` refuses to send a booking alert without
   one. A number given by the caller is read by `to_e164`: spaces, dots, dashes and brackets are removed, a bare
@@ -315,7 +320,13 @@ A tenant that takes bookings and sends alerts also has:
   `customer_channel` can be `outbox` or `telegram`. With no `owner_to`, no owner alert is sent.
 - `owner.transfer_number` is validated as a phone number and read by `transfer_to_owner`, but no call can be
   transferred yet. `owner.notify_telegram_chat_id` is not used anywhere.
-- Tune `top_k` and `min_score` per tenant against its own test questions.
+- Tune `top_k` and `min_score` per tenant: `python eval_draft.py <tenant>`, delete the bad lines in `eval/<tenant>.jsonl`, then
+  `python eval_run.py <tenant>`. The table shows, for each `min_score`, how many right pages are kept and how many
+  off-topic questions still get context.
+- `description` in the tenant config is added to the system prompt, so general questions ("what do you do?") work
+  without retrieval.
+- `agent.py` refuses to start if a tenant has kb pages but nothing indexed (for example a stale manifest). Delete
+  `vector_store/manifest_<tenant>.json` and run again.
 
 ## Knowledge pipeline
 
@@ -452,7 +463,8 @@ Model names change often, so check them against your account's current model lis
     speech. Keep them out of git and decide how long to keep them.
 10. `python manual_qa.py <tenant>` reads every PDF in `manual_sources/` directly, not from the tenant's
     subfolder. Use `tenant_docs.py add`.
-11. `retrieval.min_score` is a per-tenant setting that has not been measured. The in-memory search cache is
+11. `min_score` was measured on one tenant only (24 questions, 10 off-topic); other tenants need their own run. A
+    collection that was empty went unnoticed until the eval, which is why `agent.py` now checks. The in-memory search cache is
     cleared only by the process that ran the ingest, so a separate long-running process can serve stale results
     until it restarts.
 12. The model fallback and the Telegram flow have not been exercised by any automated test. The embedding model
@@ -477,6 +489,8 @@ Model names change often, so check them against your account's current model lis
     with no code is not caught. Its fallback sentence is in English.
 19. The call summary is queued for the CRM only when the caller number came from caller ID. A call where the caller
     only spoke a number leaves the summary out of the CRM.
+20. An Indian number must have exactly 10 digits after `+91`, so a business whose only number is a toll-free 1800
+    number cannot be set up as a tenant yet.
 
 ## Roadmap
 
@@ -490,7 +504,7 @@ Model names change often, so check them against your account's current model lis
 - [x] Refuse placeholder caller names before a slot is taken
 - [x] `confirmation_sent` true only when a message was actually delivered
 - [x] Tests for the CRM queue, worker, name check, confirmation gate, cancel, reschedule, claim check, owner
-      alerts, leads and notes (`test_crm.py`, 27 tests)
+      alerts, leads and notes (`test_crm.py`, 31 tests)
 - [x] Confirmation gate enforced by the server for booking, rescheduling and cancelling
 - [x] Reschedule tool (one transaction, new code, CRM cancel plus booking, owner told)
 - [x] Owner alerts for moved and cancelled bookings
@@ -507,7 +521,7 @@ Model names change often, so check them against your account's current model lis
 - [ ] Customer confirmation, and a message on a move or cancellation, by SMS or an approved WhatsApp template,
       behind the same `send()` function
 - [ ] Real transfer to the owner's phone, once telephony exists
-- [ ] Evaluation set per tenant, then choose `min_score` from the results
+- [x] Evaluation set and `min_score` chosen for the 115-page tenant; repeat for each new tenant
 - [ ] Review pages with numbers and warnings, then switch to `only_verified=True`
 - [ ] Automated tests, and an injection test suite: caller attacks and poisoned documents
 - [ ] FastAPI server: web chat endpoint, session store with idle timeout, site key per tenant

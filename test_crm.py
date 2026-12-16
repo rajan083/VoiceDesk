@@ -5,7 +5,7 @@ import os
 # Must come before "import bookings" / "import session": they read VOICEDESK_DB at import time.
 os.environ["VOICEDESK_DB"] = "test_crm.db"
 
-import json, time, session
+import json, time, session, gc
 from contextlib import contextmanager
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
@@ -39,6 +39,7 @@ class Flaky(StubBackend):
 
 
 def reset():
+    gc.collect()
     for f in (DB, STUB):
         if os.path.exists(f):
             os.remove(f)
@@ -506,6 +507,86 @@ def test_reschedule_retires_the_old_code():
     assert state["live"] == {"EF34GH"}
     
     
+def test_reconcile_queues_what_is_missing_and_nothing_twice():
+    import crm_admin
+    orig_db = bookings.DB
+    reset()
+    fresh_db(DB)
+    try:
+        bookings.book("demo", CFG, "2030-01-07T10:00", "Asha Rao", "+916283060669", "pipe repair", now=NOW)
+        b = bookings.book("demo", CFG, "2030-01-07T11:00", "Om Rao", "+916283060669", "drain", now=NOW)
+        assert bookings.cancel("demo", b["code"], "+916283060669", now=NOW)["ok"]
+        bookings.book("demo", CFG, "2030-01-07T12:00", "No Phone", "", "leak", now=NOW)   # never queued by design
+        assert queue_count() == 0
+        found = crm_admin.reconcile()
+        assert [k for k, *_ in found] == ["booking", "booking", "cancel"]
+        assert queue_count() == 0                      # a dry run changes nothing
+        assert len(crm_admin.reconcile(apply=True)) == 3
+        assert queue_count() == 3
+        assert crm_admin.reconcile(apply=True) == []   # nothing twice
+        assert queue_count() == 3
+    finally:
+        bookings.DB = orig_db
+        reset()
+
+@contextmanager
+def temp_tenants():
+    import shutil, tempfile
+    import tenant_config as tc
+    old = tc.TENANTS_DIR, tc.KB_DIR
+    d = tempfile.mkdtemp()
+    tc.TENANTS_DIR, tc.KB_DIR = os.path.join(d, "tenants"), os.path.join(d, "kb")
+    tc.reload()
+    try:
+        yield tc
+    finally:
+        tc.TENANTS_DIR, tc.KB_DIR = old
+        tc.reload()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_duplicate_business_name_is_refused():
+    with temp_tenants() as tc:
+        tc.create_tenant("Test Co")
+        for name in ("Test Co", "  test co "):
+            try:
+                tc.create_tenant(name)
+                assert False, "duplicate name accepted"
+            except ValueError as e:
+                assert "already exists" in str(e)
+        assert len(tc.all_tenant_ids()) == 1
+
+
+def test_ambiguous_business_name_is_not_guessed():
+    with temp_tenants() as tc:
+        a = tc.create_tenant("Alpha")["tenant_id"]
+        b = tc.create_tenant("Beta")["tenant_id"]
+        p = tc._config_path(b)                          # make a second "Alpha", as old data could have
+        with open(p, encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["business_name"] = "Alpha"
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        try:
+            tc.resolve_tenant("alpha")
+            assert False, "ambiguous name was resolved"
+        except ValueError as e:
+            assert a in str(e) and b in str(e)
+        assert tc.resolve_tenant(a) == a                # the id still works
+
+
+def test_phone_number_length_is_checked():
+    import tenant_config as tc
+    assert tc.normalize_number("+91 62830 60669") == "+916283060669"
+    assert tc.normalize_number("6283060669") == "+916283060669"      # bare number gets +91
+    assert tc.normalize_number("+1 (800) 123-4567") == "+18001234567"
+    for bad in ("+9162830", "+91628306066", "+9162830606699", "+1800123456"):
+        try:
+            tc.normalize_number(bad)
+            assert False, f"{bad} accepted"
+        except ValueError:
+            pass
+
 
 if __name__ == "__main__":
     # Runs every function whose name starts with test_, so a new test cannot be forgotten.

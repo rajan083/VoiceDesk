@@ -29,6 +29,7 @@ E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 DEFAULTS = {
     "schema_version": 1,
     "language": "en",
+    "descriptions": "",
     "greeting": "Thank you for calling {business_name}. How can I help?",
     "phone_numbers": [],
     "owner": {"notify_telegram_chat_id": None, "transfer_number": None},   # read server-side only
@@ -82,9 +83,9 @@ def check_id(tenant_id):
 
 
 def normalize_number(raw):
-    n = re.sub(r"[\s().-]", "", str(raw))
-    if not to_e164(n):
-        raise ValueError(f"phone number must be in +E.164 form, got {raw!r}")
+    n = to_e164(raw)
+    if n.startswith("+1") and len(n) != 12:         # US / Canada: 10 digits
+        raise ValueError(f"a +1 number needs 10 digits after +1, got {raw!r}")
     return n
 
 
@@ -157,7 +158,9 @@ def resolve_tenant(value):
         return t
     names = [t for t in ids                         # business name, ignoring case
              if load_tenant(t)["business_name"].strip().lower() == value.lower()]
-    return names[0] if len(names) == 1 else None
+    if len(names) > 1:
+        raise ValueError(f"{value!r} matches several tenants ({', '.join(names)}); use the tenant id")
+    return names[0] if names else None
 
 def connect_owner(tenant_id, minutes=10):
     """Print a one-time Telegram link and wait for the owner to tap it. Saves their chat id in the config."""
@@ -213,6 +216,12 @@ def create_tenant(business_name, phone_numbers=(), tenant_id=None, **overrides):
     """Create a tenant and its folders. The ID is generated unless one is passed. Returns the config."""
     if not str(business_name).strip():
         raise ValueError("business_name is required")
+    
+    want = str(business_name).strip().lower()
+    for t in all_tenant_ids():
+        if load_tenant(t)["business_name"].strip().lower() == want:
+            raise ValueError(f"a tenant named {business_name!r} already exists ({t}); use a different name")
+        
     tenant_id = check_id(tenant_id) if tenant_id else new_tenant_id()
     path = _config_path(tenant_id)
     if os.path.exists(path):
