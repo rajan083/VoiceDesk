@@ -436,9 +436,7 @@ Model names change often, so check them against your account's current model lis
 2. **No call is transferred.** `agent.py` never passes the `transfer` argument to `Session`, so
    `transferring` can't happen. With owner alerts configured the result is `callback_requested`, and for a tenant
    without them it is `not_available`.
-3. **The ingest prints a tokenizer warning (`646 > 256`).** `chunk_body` is now one token-based definition and
-   `MAX_CHUNK_TOKENS` is 180, but some text of 646 tokens still goes through the tokenizer. It has not been traced
-   whether it is only counted or embedded as one piece. `toc_files` in the ingest result is always empty.
+3. `toc_files` in the ingest result is always empty.
 4. `agent.py` ingests with `only_verified=False`, so unreviewed transcriptions are served. A vision model can
    misread numbers and units, so check prices, hours and warnings against the PDF before you verify a page.
 5. `.gitignore` already covers `*.db`, `*.jsonl`, `*.log`, `*.wav`, `calls/`, `models/` and the data folders, so
@@ -454,33 +452,30 @@ Model names change often, so check them against your account's current model lis
     speech. Keep them out of git and decide how long to keep them.
 10. `python manual_qa.py <tenant>` reads every PDF in `manual_sources/` directly, not from the tenant's
     subfolder. Use `tenant_docs.py add`.
-11. `agent.py` still contains `answer()` and `llm()`, which nothing calls. `notify.py` still imports `smtplib`
-    and `EmailMessage`. Playback uses `os.startfile`, so it works on Windows only.
-12. `tts.py` raises a `NameError` if the response has no usage data, because `usage` is only set inside an `if`.
-13. `retrieval.min_score` is a per-tenant setting that has not been measured. The in-memory search cache is
+11. `retrieval.min_score` is a per-tenant setting that has not been measured. The in-memory search cache is
     cleared only by the process that ran the ingest, so a separate long-running process can serve stale results
     until it restarts.
-14. The model fallback and the Telegram flow have not been exercised by any automated test. The embedding model
+12. The model fallback and the Telegram flow have not been exercised by any automated test. The embedding model
     is English-focused, so test a multilingual model before serving other languages. Near-duplicate chunks from
     repeated manual sections can crowd out other results.
-15. **The CRM can drift from `bookings`.** A booking, cancellation or move is saved first and queued second. If
+13. **The CRM can drift from `bookings`.** A booking, cancellation or move is saved first and queued second. If
     the code fails between the two (this happened once with a typo in `cancel_booking`), the database and the CRM
     disagree. `python crm_admin.py reconcile` finds bookings that never reached the queue and queues them, but it
     compares `voicedesk.db` with the queue only, not with the CRM, and nothing runs it automatically.
-16. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
+14. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
     Notes and summaries upsert the contact with a name of `None`, so the real backend must never overwrite an
     existing name with it, and needs a policy for updating a contact.
-17. The confirmation gate forces a read-back, but the model decides whether the reply was a yes. In one test it
+15. The confirmation gate forces a read-back, but the model decides whether the reply was a yes. In one test it
     booked after "hmm", and it once took a bare "haan" to a question about three times as a choice (the read-back
     still caught it). The name check is a short blocklist, so it does not catch every placeholder, and nothing
     checks that the name was said by the caller.
-18. A job in the queue that fails permanently is marked `dead`. `python crm_admin.py status` lists dead jobs and exits with code 1 when
+16. A job in the queue that fails permanently is marked `dead`. `python crm_admin.py status` lists dead jobs and exits with code 1 when
     there is one, but nothing runs it on a schedule or alerts the owner yet. Add that before the real backend goes live.
-19. **The customer is not told when a booking moves or is cancelled.** The only customer message is the booking
+17. **The customer is not told when a booking moves or is cancelled.** The only customer message is the booking
     confirmation, so once real SMS or WhatsApp exists, the customer would keep a message with the old time and code.
-20. **The claim check is partial.** It looks only at confirmation codes. A reply that says "I've cancelled it"
+18. **The claim check is partial.** It looks only at confirmation codes. A reply that says "I've cancelled it"
     with no code is not caught. Its fallback sentence is in English.
-21. The call summary is queued for the CRM only when the caller number came from caller ID. A call where the caller
+19. The call summary is queued for the CRM only when the caller number came from caller ID. A call where the caller
     only spoke a number leaves the summary out of the CRM.
 
 ## Roadmap
