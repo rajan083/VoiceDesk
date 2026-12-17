@@ -9,10 +9,12 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 > pipeline, the multi-tenant setup, the agent with its tools (booking, cancelling and rescheduling), speech in
 > and out (on audio files), owner alerts, call logs and a durable queue that mirrors bookings, cancellations,
 > moves, leads, notes and call summaries to a CRM are in place. The real CRM backend, a real customer message, a
-> real call transfer, live microphone streaming, telephony, a web chat server and a portal are not built.
+> real call transfer, telephony, a web chat server and a portal are not built. A live voice mode on the Gemini
+> Live API exists: its typed version is tested end to end, its microphone version has not been used with a real
+> voice yet.
 > Each section is marked `[built]`, `[partial]` or `[planned]`. Update the markers as the project changes, and
 > don't describe a planned part as working.
-> Last updated 2026-12-15 from the working tree (no commit hash recorded). Run the tests with
+> Last updated 2026-12-17 from the working tree (no commit hash recorded). Run the tests with
 > `python test_crm.py`; it prints `all 31 passed`. They cover the CRM queue, the worker, the booking name check,
 > the confirmation gate, cancelling, rescheduling, the claim check and the owner alerts. The knowledge pipeline,
 > retrieval and model fallback have no automated tests, and the model's own behavior is only checked by hand.
@@ -52,7 +54,11 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Retrieval tuning and evaluation set | [built] | `eval_draft.py` drafts questions (English and Hinglish) from kb pages, `eval_run.py` reports the right-page rate and a `min_score` table with off-topic questions. Measured once on the 115-page tenant: 96% in the top 5, `min_score` 0.25. Small sample (24 questions) |
 | Automated tests (`test_crm.py`) | [partial] | 31 tests: CRM queue and worker, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads and notes, reconcile, tenant names and phone numbers. Nothing yet for retrieval, model fallback or Telegram, and the model itself is only tested by hand |
 | Injection test suite | [planned] | |
-| Live microphone, streaming, barge-in | [planned] | |
+| Live voice mode (`agent.py --type`, typed input, live model) | [built] | Gemini Live API through `LiveSession` in `session.py`. Tested on typed calls: search, book, move, cancel, summary. Not covered by `test_crm.py` |
+| Live voice mode (`agent.py --live`, microphone and speaker) | [partial] | Runs, greets and hangs up cleanly. Never tested with a real voice. Needs headphones. The speech threshold `SPEECH_RMS = 500` is a guess |
+| Live guards (unverified code, claim without tool, unsourced number) | [partial] | Log and print only, they cannot take back audio already played. The number guard cannot see numbers spoken as words |
+| Live evaluation (`live_eval.py`) | [built] | Sends eval questions as text to the live model. 10 questions on the plumbing tenant: searched 100%, right page 100%, 0% unsourced numbers. 12 on the 115-page tenant: 100% and 100% (before the docs-language change; rerun pending) |
+| Barge-in, session resumption past 15 minutes | [planned] | Barge-in is handled by the server; interruptions are logged, not tested with a voice |
 | Web chat server and telephony | [planned] | |
 | Portal and API | [planned] | |
 
@@ -65,7 +71,7 @@ OFFLINE: build one tenant's knowledge
          4-page slices,                                                                   embed, store in
          cache, retry)                                                                    tenant_<id> collection)
 
-ONLINE: one conversation (one run of agent.py)
+ONLINE: one conversation (one run of agent.py, text or .wav mode)
  typed text, or a .wav file   +   optional caller number (simulated caller ID)
    -> stt.py (if audio) -> tenant resolved by the server (id / dialed number / business name)
    -> Session: retrieve chunks for the question -> Gemini chat + tools -> reply
@@ -83,6 +89,18 @@ ONLINE: one conversation (one run of agent.py)
          -> the summary is queued for the CRM (only when the caller number came from caller ID)
          -> crm.flush(): the worker pushes queued jobs to the CRM backend
             (retry with backoff, then dead; a CRM outage never blocks a call)
+
+LIVE: one conversation on the Gemini Live API (agent.py --live, or --type for typed input)
+ microphone (16 kHz) or typed text -> LiveSession (a Session subclass) <-> Gemini Live model -> speaker (24 kHz)
+   - same prompt, tools, confirmation gate, owner alerts, CRM queue, call log and summary as above
+   - search_documents(query) tool wraps the same retrieval; the prompt forces a search for every business fact
+     and forbids numbers that did not come from a tool or the caller. The query is written in the tenant's
+     `docs_language`, the answer in the caller's language
+   - "caller turn" for the gate is counted from microphone level (300 ms above SPEECH_RMS, ignored while the
+     bot is playing) or from typed lines
+   - guards log (never block) an unverified code, a booked/cancelled claim without a tool call, and a spoken
+     number found in no source
+   - one session lasts about 15 minutes; the end of the call runs the same log, summary and crm.flush()
 ```
 
 The booking in `voicedesk.db` is the source of truth for slots. The CRM is a mirror that is written to later.
@@ -95,11 +113,13 @@ in one call is one lead. A move is a cancel job followed by a booking job.
 
 ```
 VoiceDesk/
-  agent.py              entry point: resolves the tenant, indexes pages, chat loop, .wav input
-  session.py            one Session per call: prompt, tools, retrieval, model fallback, call log, summary
+  agent.py              entry point: resolves the tenant, indexes pages, chat loop, .wav input, --live and --type
+  session.py            one Session per call: prompt, tools, retrieval, model fallback, call log, summary;
+                        LiveSession (Gemini Live) and its guards at the end of the file
   bookings.py           availability, bookings, cancelling, rescheduling and notes in SQLite (voicedesk.db)
   crm_admin.py          queue status, requeue of dead jobs, reconcile of bookings that never reached the queue
   eval_draft.py         drafts retrieval test questions per tenant into eval/<tenant>.jsonl
+  live_eval.py          live-model check: does it search first, is the right page among the passages, unsourced numbers
   eval_run.py           retrieval report: right page in top 5, min_score table, misses
   crm/                  CRM sync: queue, worker and backends (see "CRM sync")
     __init__.py           public functions: enqueue_booking, enqueue_cancel, flush
@@ -198,6 +218,18 @@ python agent.py "Plumbing Agency"
 python agent.py "Plumbing Agency" +919999900000      # optional caller number, in +E.164 form
 ```
 
+**4. Live voice (Gemini Live API)**
+
+```powershell
+python agent.py "Plumbing Agency" +919999900000 --type    # typed input, live model, no audio hardware
+python agent.py "Plumbing Agency" +919999900000 --live    # microphone and speaker, use headphones
+python live_eval.py "Plumbing Agency" --n 12              # does the live model search and cite the right page
+```
+
+`--type` is the tested path. `--live` needs `pip install sounddevice` and headphones, because the bot's own voice
+would otherwise be heard as the caller. Set `LIVE_MODEL` in `.env` to change the model. Use only your own voice
+and fake data on the free tier (see Telephony and privacy notes).
+
 The agent prints the tenant's greeting, indexes any new pages (`agent.py` indexes unverified pages too), then
 answers until you type `exit` or `quit`. On exit it prints the call summary. A run of `agent.py` is one call: one
 `Session`, one call log. With a caller number, the agent never asks for a number and the owner's alert marks it
@@ -280,6 +312,7 @@ skips bookings without a phone number, as the booking tools do. It does not read
   "phone_numbers": [],
   "owner": {"notify_telegram_chat_id": null, "transfer_number": null},
   "retrieval": {"top_k": 5, "min_score": 0.25},
+  "docs_language": "English",
   "description": "One sentence on what the business does (added to the prompt)"
 }
 ```
@@ -323,6 +356,8 @@ A tenant that takes bookings and sends alerts also has:
 - Tune `top_k` and `min_score` per tenant: `python eval_draft.py <tenant>`, delete the bad lines in `eval/<tenant>.jsonl`, then
   `python eval_run.py <tenant>`. The table shows, for each `min_score`, how many right pages are kept and how many
   off-topic questions still get context.
+- `docs_language` is the language of the tenant's documents. In live mode the model writes its search query in
+  that language, which raised Hinglish retrieval from 60% to 100% on the plumbing tenant (10 questions).
 - `description` in the tenant config is added to the system prompt, so general questions ("what do you do?") work
   without retrieval.
 - `agent.py` refuses to start if a tenant has kb pages but nothing indexed (for example a stale manifest). Delete
@@ -434,6 +469,7 @@ Email and WhatsApp were removed in commit `e175127`.
 | Answers, chat and call summary | `gemini-3.1-flash-lite`, then `FALLBACK_MODELS` | `agent.py` (`MODEL`), `session.py` |
 | Page transcription | `gemini-3.1-flash-lite`, no fallback | `manual_qa.py` |
 | Speech to text | `gemini-3.1-flash-lite` built from `FALLBACK_MODELS`; the first entry is wrong (Known issues, item 1) | `stt.py` |
+| Live voice (speech in and out in one model) | `gemini-3.8-live` (override with `LIVE_MODEL`), 16 kHz in, 24 kHz out | `session.py` (`LiveSession`) |
 | Text to speech | `gemini-3.8-flash-lite-tts`, voice Kore, 24 kHz mono WAV | `tts.py` |
 | Embeddings | `all-MiniLM-L6-v2` (sentence-transformers), loaded once per process from `models/` | `rag_pipeline.py` |
 
@@ -491,6 +527,20 @@ Model names change often, so check them against your account's current model lis
     only spoke a number leaves the summary out of the CRM.
 20. An Indian number must have exactly 10 digits after `+91`, so a business whose only number is a toll-free 1800
     number cannot be set up as a tenant yet.
+21. **The live microphone path has not been tested with a real voice.** Only the greeting and a clean hang-up
+    were run. `SPEECH_RMS = 500` and the 300 ms rule that counts a caller turn are untuned guesses. Without
+    headphones the bot hears itself.
+22. **The live guards only log.** Audio already played cannot be taken back. The number guard cannot see numbers
+    spoken as words ("five five five"), and the claim guard is a regex on booked/cancelled-type phrases in
+    English and Hinglish.
+23. **Free-tier privacy.** On the Gemini free tier, Google may use submitted content to improve its products.
+    Use only your own voice, fake data and non-confidential documents there. Real customer calls need the paid
+    tier and the data-protection check first. `live_eval.py` also sends manual text to the model.
+24. **A live session lasts about 15 minutes.** There is no session resumption, so a longer call ends.
+25. **Tool turns are slow in live mode (2 to 3 s)** because the owner alert is sent inside the tool call.
+    Plain turns take 1.4 to 1.7 s.
+26. **Live evaluation is small and text-only.** 10 to 12 questions per tenant, typed. It says nothing about
+    accents, noise or interruptions.
 
 ## Roadmap
 
@@ -525,9 +575,11 @@ Model names change often, so check them against your account's current model lis
 - [ ] Review pages with numbers and warnings, then switch to `only_verified=True`
 - [ ] Automated tests, and an injection test suite: caller attacks and poisoned documents
 - [ ] FastAPI server: web chat endpoint, session store with idle timeout, site key per tenant
-- [ ] Live microphone and streaming speech, then barge-in and call limits
+- [x] Live voice mode on the Gemini Live API, typed path tested, with guards and `live_eval.py`
+- [ ] Test the microphone path with a real voice (headphones), tune `SPEECH_RMS`
+- [ ] Session resumption for calls over 15 minutes, call limits
+- [ ] Send owner alerts and CRM jobs in the background to shorten booking turns
 - [ ] Portal: profile, document upload with status, test call, call list, Telegram link for owners
-- [ ] Streaming speech in and out, measured against a latency budget of about 1.5 s per turn
 - [ ] Telephony: browser or local microphone first, then one real number. `session.close()` and `crm.flush()` must
       run when the line drops, not only when someone types quit
 
@@ -535,6 +587,8 @@ Model names change often, so check them against your account's current model lis
 
 - A phone call reaches your software only if a carrier delivers it. Each tenant needs a number on a carrier
   you control, and a business can forward its existing number to it.
+- Live mode on the free tier: Google may use the content to improve its products. Own voice and fake data only.
+  Real customer calls need the paid tier and the data-protection check.
 - Develop with a browser or laptop microphone first, and buy a real number only for the final demo.
 - The CRM queue (`crm_outbox` in `voicedesk.db`) and the stub file `crm_stub.jsonl` hold callers' names and phone
   numbers, like the call logs. Keep them out of git and decide how long to keep them. Writing into a real CRM
