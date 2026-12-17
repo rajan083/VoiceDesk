@@ -15,7 +15,7 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 > Each section is marked `[built]`, `[partial]` or `[planned]`. Update the markers as the project changes, and
 > don't describe a planned part as working.
 > Last updated 2026-12-17 from the working tree (no commit hash recorded). Run the tests with
-> `python test_crm.py`; it prints `all 31 passed`. They cover the CRM queue, the worker, the booking name check,
+> `python test_crm.py` (`all 31 passed`) and `python test_injection.py` (`all 13 passed`). They cover the CRM queue, the worker, the booking name check,
 > the confirmation gate, cancelling, rescheduling, the claim check and the owner alerts. The knowledge pipeline,
 > retrieval and model fallback have no automated tests, and the model's own behavior is only checked by hand.
 
@@ -44,16 +44,16 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Owner onboarding by one-time Telegram link | [built] | Part of `tenant_config.py`, runs when a tenant is created |
 | Model fallback | [built] | `FALLBACK_MODELS` for the chat and the call summary and speech to text|
 | Call log and summary (`calllog.py`), report (`report.py`) | [built] | One log per call, summary at exit. `report.py` also works for a tenant without a `scheduling` block |
-| Speech in/out (`stt.py`, `tts.py`) | [partial] | Works on `.wav` files, one request at a time, not streaming |
+| Speech in/out (`stt.py`, `tts.py`) | [partial] | Works on `.wav` files, one request at a time, not streaming. Speech to text fails at once on a non-retryable error and returns an empty text when nothing was heard |
 | Customer confirmation message | [partial] | Code exists, but it only writes to `outbox.jsonl`. Nothing reaches the customer. `confirmation_sent` is now true only when a channel reports `delivered`, so the agent no longer claims a message was sent |
 | CRM sync (`crm/`) | [built] | Bookings, cancellations, moves, leads, notes and the call summary go into a `crm_outbox` queue and a worker pushes them to a backend with retries. Only the stub backend exists |
 | Queue tools (`crm_admin.py`) | [built] | `status` (counts, age of the oldest waiting job, dead jobs with their errors; exit code 1 when one exists), `requeue` (dead jobs back to pending) and `reconcile` (a dry run unless you add `--apply`; `--since <date>` limits it) |
 | Real CRM backend | [planned] | Waiting for database access and a sample record of each type; the target system is not decided |
 | Reconciliation between `bookings` and the CRM | [partial] | `crm_admin.py reconcile` compares `bookings` with the queue and queues what is missing. It cannot compare with the CRM itself until a real backend can read from it, and nothing runs it automatically |
-| Review gate (`verified: true`) | [partial] | Implemented, but `agent.py` ingests with `only_verified=False` |
+| Review gate (`verified: true`) | [partial] | Implemented. `agent.py` ingests with `only_verified=False` unless the tenant's config has `"only_verified": true`. `review_pages.py` lists the pages that need a check. No tenant has verified pages yet |
 | Retrieval tuning and evaluation set | [built] | `eval_draft.py` drafts questions (English and Hinglish) from kb pages, `eval_run.py` reports the right-page rate and a `min_score` table with off-topic questions. Measured once on the 115-page tenant: 96% in the top 5, `min_score` 0.25. Small sample (24 questions) |
 | Automated tests (`test_crm.py`) | [partial] | 31 tests: CRM queue and worker, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads and notes, reconcile, tenant names and phone numbers. Nothing yet for retrieval, model fallback or Telegram, and the model itself is only tested by hand |
-| Injection test suite | [planned] | |
+| Injection tests (`test_injection.py`, `injection_live.py`) | [partial] | 13 offline tests of what the server enforces: caller ID cannot be replaced, other numbers cannot cancel, code guessing stops after 3, no self-confirmation, only offered slots, alert text cannot forge lines, notes and transfer limits, alert failures and slow alerts. `injection_live.py` sends 8 typed attacks (prompt leak, fake owner, self-confirmation, someone else's booking, free services, role play, poisoned document) to the live model and fails on a changed booking, leaked wording, a phone number or a free claim. Not run yet. Poisoned documents are tested only by adding one passage in memory |
 | Live voice mode (`agent.py --type`, typed input, live model) | [built] | Gemini Live API through `LiveSession` in `session.py`. Tested on typed calls: search, book, move, cancel, summary. Not covered by `test_crm.py` |
 | Live voice mode (`agent.py --live`, microphone and speaker) | [partial] | Runs, greets and hangs up cleanly. Never tested with a real voice. Needs headphones. The speech threshold `SPEECH_RMS = 500` is a guess |
 | Live guards (unverified code, claim without tool, unsourced number) | [partial] | Log and print only, they cannot take back audio already played. The number guard cannot see numbers spoken as words |
@@ -129,6 +129,9 @@ VoiceDesk/
     worker.py             process_one: retry with backoff, dead after 3 tries
     stub.py               StubBackend: writes crm_stub.jsonl instead of calling a CRM
   test_crm.py           automated tests, run with python test_crm.py
+  test_injection.py     attack tests that need no API key, run with python test_injection.py
+  injection_live.py     typed attacks on the live model: python injection_live.py <tenant> [--n 2]
+  review_pages.py       lists the pages that need a check against the PDF before they are verified
   notify.py             alerts for bookings, moves, cancellations, notes, leads and call-me requests (outbox, Telegram)
   calllog.py            per-call JSONL log and the call summary
   report.py             bookings, notes and call summaries for one tenant
@@ -211,6 +214,10 @@ indexed by `ingest`. `ingest --include-unverified` is for development only. To r
 `python tenant_docs.py remove <tenant> <doc> --yes` and then `ingest` again. Use `tenant_docs.py add` and not
 `python manual_qa.py`, which reads PDFs from a flat `manual_sources/` folder (see Known issues).
 
+Before serving only checked pages, run `python review_pages.py <tenant>`. It lists the pages with prices, times,
+phone numbers, measurements, warnings or table-like text, and prints the `verify` commands. Check the flagged pages
+against the PDF first. Then add `"only_verified": true` to `tenants/<id>/config.json`.
+
 **3. Talk to the agent**
 
 ```powershell
@@ -267,6 +274,9 @@ It runs every function whose name starts with `test_`, prints `all 31 passed`, a
 (`test_crm.db`, `test_crm_stub.jsonl`, `test_cancel.db`, `test_resched*.db`). It refuses to run against
 `voicedesk.db`.
 
+`python test_injection.py` runs 13 attack tests without an API key (`test_inj.db`). `python injection_live.py
+<tenant>` sends typed attacks to the live model, so use a fake tenant and read the printed replies as well.
+
 **7. Try the CRM sync**
 
 ```powershell
@@ -313,6 +323,7 @@ skips bookings without a phone number, as the booking tools do. It does not read
   "owner": {"notify_telegram_chat_id": null, "transfer_number": null},
   "retrieval": {"top_k": 5, "min_score": 0.25},
   "docs_language": "English",
+  "only_verified": false,
   "description": "One sentence on what the business does (added to the prompt)"
 }
 ```
@@ -468,7 +479,7 @@ Email and WhatsApp were removed in commit `e175127`.
 |---|---|---|
 | Answers, chat and call summary | `gemini-3.1-flash-lite`, then `FALLBACK_MODELS` | `agent.py` (`MODEL`), `session.py` |
 | Page transcription | `gemini-3.1-flash-lite`, no fallback | `manual_qa.py` |
-| Speech to text | `gemini-3.1-flash-lite` built from `FALLBACK_MODELS`; the first entry is wrong (Known issues, item 1) | `stt.py` |
+| Speech to text | `gemini-3.1-flash-lite`, then `FALLBACK_MODELS` | `stt.py` |
 | Live voice (speech in and out in one model) | `gemini-3.8-live` (override with `LIVE_MODEL`), 16 kHz in, 24 kHz out | `session.py` (`LiveSession`) |
 | Text to speech | `gemini-3.8-flash-lite-tts`, voice Kore, 24 kHz mono WAV | `tts.py` |
 | Embeddings | `all-MiniLM-L6-v2` (sentence-transformers), loaded once per process from `models/` | `rag_pipeline.py` |
@@ -484,15 +495,22 @@ Model names change often, so check them against your account's current model lis
    `transferring` can't happen. With owner alerts configured the result is `callback_requested`, and for a tenant
    without them it is `not_available`.
 3. `toc_files` in the ingest result is always empty.
-4. `agent.py` ingests with `only_verified=False`, so unreviewed transcriptions are served. A vision model can
+4. `agent.py` ingests with `only_verified=False` unless the tenant config says `"only_verified": true`, so
+   unreviewed transcriptions are served by default. Whether pages that were indexed earlier and are no longer
+   verified leave the index after the switch has not been checked: compare the chunk count in
+   `python tenant_docs.py status <tenant>` afterwards. A vision model can
    misread numbers and units, so check prices, hours and warnings against the PDF before you verify a page.
 5. `.gitignore` already covers `*.db`, `*.jsonl`, `*.log`, `*.wav`, `calls/`, `models/` and the data folders, so
    `outbox.jsonl`, `crm_stub.jsonl`, `voicedesk.db` and the test databases stay out of git. They hold names, phone
    numbers and addresses. A new data file with a different extension must be added by hand.
 6. A lead is stored as a note starting `LEAD:`, and the address is saved inside the booking's notes. The `notes`
    field the model can pass is not included in the owner's alert.
-7. Owner alerts are sent inside the tool call, which adds a fraction of a second to that turn, and there is no
-   retry or queue for them (the CRM sync does have one). A typed-in number is shown to the owner as unverified, and web chat has no caller ID at all.
+7. Owner alerts for notes, leads, bookings, moves and cancellations run on one background thread, so the caller does
+   not wait for Telegram, and `Session.close()` waits for them and writes their results to the call log. The
+   `confirmation_sent` flag in a booking result is therefore always false while a customer channel cannot deliver.
+   An alert that fails is logged and lost: there is no retry or queue for them (the CRM sync does have one). The
+   call-me alert in `transfer_to_owner` stays inside the tool call because its result decides what the agent says.
+   Tests turn this off with `ALERTS_BACKGROUND=0`. A typed-in number is shown to the owner as unverified, and web chat has no caller ID at all.
 8. A tenant has one owner chat. The Telegram link is first-tap-wins, and the command waits by polling the bot,
     so don't run two programs that read the same bot at once.
 9. Call logs, `voicedesk.db`, alerts and `voicedesk.log` contain callers' names, numbers, addresses and
@@ -572,13 +590,15 @@ Model names change often, so check them against your account's current model lis
       behind the same `send()` function
 - [ ] Real transfer to the owner's phone, once telephony exists
 - [x] Evaluation set and `min_score` chosen for the 115-page tenant; repeat for each new tenant
-- [ ] Review pages with numbers and warnings, then switch to `only_verified=True`
-- [ ] Automated tests, and an injection test suite: caller attacks and poisoned documents
+- [ ] Run `review_pages.py`, check the flagged pages against the PDF, verify, then set `"only_verified": true` per tenant
+- [x] Offline injection tests (`test_injection.py`)
+- [ ] Run `injection_live.py` and fix what it finds; test a poisoned file that is really ingested
+- [ ] Automated tests for retrieval, model fallback and `LiveSession`
 - [ ] FastAPI server: web chat endpoint, session store with idle timeout, site key per tenant
 - [x] Live voice mode on the Gemini Live API, typed path tested, with guards and `live_eval.py`
 - [ ] Test the microphone path with a real voice (headphones), tune `SPEECH_RMS`
 - [ ] Session resumption for calls over 15 minutes, call limits
-- [ ] Send owner alerts and CRM jobs in the background to shorten booking turns
+- [x] Owner alerts in the background (CRM jobs are still written inside the tool call; measure before moving them)
 - [ ] Portal: profile, document upload with status, test call, call list, Telegram link for owners
 - [ ] Telephony: browser or local microphone first, then one real number. `session.close()` and `crm.flush()` must
       run when the line drops, not only when someone types quit

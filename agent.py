@@ -25,7 +25,12 @@ USAGE = ('usage: python agent.py <tenant id | phone number | business name> [cal
 
 def voice_answer(session, audio_path, out_path="reply.wav"):
     t0 = time.time(); question = stt_llm(audio_path)
-    t1 = time.time(); reply, hits = session.turn(question, voice=True)
+    t1 = time.time()
+    if not question:                                 # nothing was heard: don't send an empty turn to the model
+        reply, hits = "Sorry, I didn't catch that. Could you say it again?", []
+        tts_llm(reply, filename=out_path)
+        return question, reply, hits
+    reply, hits = session.turn(question, voice=True)
     t2 = time.time(); tts_llm(reply, filename=out_path)
     t3 = time.time()
     log.info("tenant=%s stt_ms=%d turn_ms=%d tts_ms=%d heard=%r",
@@ -48,7 +53,9 @@ def prepare(tenant_arg, caller_arg=None):
         sys.exit(str(e))
     log.info("resolved %r -> %s", tenant_arg, tenant_id)
 
-    result = rag.ingest_tenant(tenant_id, only_verified=False)  # skips unchanged files
+    # "only_verified": true in the tenant's config.json serves only pages that were checked against the PDF
+    only_verified = bool(tc.load_tenant(tenant_id).get("only_verified", False))
+    result = rag.ingest_tenant(tenant_id, only_verified=only_verified)  # skips unchanged files
     print(result)
     log.info("ingest tenant=%s %s", tenant_id, result)
     kb_files = [f for _, _, fs in os.walk(os.path.join(rag.KB_DIR, tenant_id))

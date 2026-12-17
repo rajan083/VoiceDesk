@@ -1,6 +1,7 @@
 """One Session per call. Holds the conversation (via the SDK chat object),
 the tenant, the tools and the call log. agent.py builds it and calls turn()."""
 import asyncio, inspect, json, os, re, time, logging, datetime as dt
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from google.genai import types
@@ -105,6 +106,44 @@ def _safe_alert(log, fn, *args):
     except Exception:
         _log.exception("owner alert failed")
 
+# Owner alerts (a Telegram request) are slow and the booking is already saved when they run, so they go to one
+# worker thread and the caller does not wait. Session.close() waits for them and writes them to the call log.
+# Tests set ALERTS_BACKGROUND=0 to get the old behavior: send inside the tool call and return the result.
+BACKGROUND_ALERTS = os.environ.get("ALERTS_BACKGROUND", "1") != "0"
+_alert_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="owner-alerts")
+
+
+def _alert(log, pending, fn, *args):
+    """Send an owner alert. Never raises. Returns the result when it ran now, {} when it was queued."""
+    if not BACKGROUND_ALERTS:
+        try:
+            out = fn(*args)
+            log.add("tool", "notify", result=out)
+            return out
+        except Exception:
+            _log.exception("owner alert failed")
+            return {}
+
+    def run():
+        try:
+            return fn(*args)
+        except Exception:
+            _log.exception("owner alert failed")
+            return {"ok": False, "error": "alert_failed"}
+    pending.append(_alert_pool.submit(run))
+    return {}
+
+
+def drain_alerts(log, pending, timeout=20):
+    """Wait for the queued alerts and write their results to the call log. Call at hang-up."""
+    for f in pending:
+        try:
+            log.add("tool", "notify", result=f.result(timeout=timeout))
+        except Exception:
+            _log.exception("owner alert did not finish")
+    pending.clear()
+
+
 def _should_fall_back(e):
     """Overload, rate limit or a model your key can't use: try the next model. Other errors are real bugs."""
     code = getattr(e, "code", None) or getattr(e, "status_code", None)
@@ -117,7 +156,8 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
     save_note is always available; booking tools only when the tenant has a scheduling block."""
 
     booked = {}
-    
+    pending = state.setdefault("alerts", []) if state is not None else []
+
     def _issue(code):      # a code the tools just handed out
         if state is not None and code:
             state["codes"].add(code)
@@ -156,7 +196,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
         if out.get("ok"):
             if contact:
                 enqueue_note(tenant_id, log.id, note, contact)
-            _safe_alert(log, notify.note_alert, tenant_id, note, caller_phone, contact)
+            _alert(log, pending, notify.note_alert, tenant_id, note, caller_phone, contact)
         return out
     
     def save_lead(caller_name: str, need: str, address: str = "", callback_time: str = "",
@@ -177,8 +217,8 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
         if out.get("ok"):
             if contact:
                 enqueue_lead(tenant_id, log.id, caller_name, need, address, callback_time, contact)
-            _safe_alert(log, notify.lead_alert, tenant_id, caller_name, need, address,
-                        callback_time, caller_phone, contact)
+            _alert(log, pending, notify.lead_alert, tenant_id, caller_name, need, address,
+                   callback_time, caller_phone, contact)
         return out
     
     asked = {}                      # one request per call, so a repeat can't spam the owner
@@ -257,9 +297,8 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             if contact:
                 _issue(out["code"])
                 enqueue_booking(tenant_id, log.id, start, sch["timezone"], caller_name, contact, service, out["code"], )
-            sent = notify.booking_alerts(tenant_id, out, start, caller_name, service,
-                                         caller_phone, address, contact)
-            log.add("tool", "notify", result=sent)
+            sent = _alert(log, pending, notify.booking_alerts, tenant_id, out, start, caller_name, service,
+                          caller_phone, address, contact)        # {} when queued: the customer part is unknown
             out = {**out, "confirmation_sent": bool(sent.get("customer", {}).get("delivered"))}
             booked[key] = out
             log.add("tool", "book_result", result=out)
@@ -284,9 +323,9 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
                 _retire(out["code"])
                 _forget(out["code"])
                 enqueue_cancel(tenant_id, log.id, out["code"], out["start_utc"])
-                _safe_alert(log, notify.change_alert, tenant_id, "cancelled",
-                            _local_iso(out["start_utc"], sch["timezone"]), out["code"],
-                            caller_phone, contact)
+                _alert(log, pending, notify.change_alert, tenant_id, "cancelled",
+                       _local_iso(out["start_utc"], sch["timezone"]), out["code"],
+                       caller_phone, contact)
             else:
                 cancels["failed"] += 1
         log.add("tool", "cancel_booking", args={"code": code}, result=out)
@@ -316,9 +355,9 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             enqueue_cancel(tenant_id, log.id, out["old_code"], out["old_start_utc"])
             enqueue_booking(tenant_id, log.id, new_start, sch["timezone"],
                             out["caller_name"], contact, out["service"], out["code"])
-            _safe_alert(log, notify.change_alert, tenant_id, "moved",
-                        _local_iso(out["old_start_utc"], sch["timezone"]), out["old_code"],
-                        caller_phone, contact, new_start, out["code"], out["caller_name"])
+            _alert(log, pending, notify.change_alert, tenant_id, "moved",
+                   _local_iso(out["old_start_utc"], sch["timezone"]), out["old_code"],
+                   caller_phone, contact, new_start, out["code"], out["caller_name"])
         log.add("tool", "reschedule_booking", args=args, result=out)
         return out
 
@@ -329,7 +368,7 @@ class Session:
     def __init__(self, tenant_id, client, model, voice=False, caller_phone=None, transfer=None):
         self.tenant_id, self.client, self.model = tenant_id, client, model
         self.caller_phone = caller_phone
-        self.state = {"turn": 0, "staged": None, "codes": set(), "live": set()}
+        self.state = {"turn": 0, "staged": None, "codes": set(), "live": set(), "alerts": []}
         self._said = ""
         self.cfg = tc.load_tenant(tenant_id)
         self.log = CallLog(tenant_id)
@@ -409,6 +448,7 @@ class Session:
 
     def close(self):
         """Call once at hangup. Writes calls/<tenant>/<id>.summary.txt for report.py."""
+        drain_alerts(self.log, self.state["alerts"])
         if not self.log.path.exists():
             return None
         err = None

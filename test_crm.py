@@ -4,6 +4,7 @@ import os
 
 # Must come before "import bookings" / "import session": they read VOICEDESK_DB at import time.
 os.environ["VOICEDESK_DB"] = "test_crm.db"
+os.environ["ALERTS_BACKGROUND"] = "0"
 
 import json, time, session, gc
 from contextlib import contextmanager
