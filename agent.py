@@ -10,7 +10,7 @@ import rag_pipeline as rag
 import tenant_config as tc
 from tts import tts_llm
 from stt import stt_llm
-from session import Session, LiveSession
+from session import Session, LiveSession, greeting_for
 import crm
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -150,7 +150,7 @@ class Talk:
 
 
 def _greeting_text(call):
-    greeting = call.cfg["greeting"].format(business_name=call.cfg["business_name"])
+    greeting = greeting_for(call.cfg)
     return f"The caller has just connected. Say this greeting, word for word, and nothing else: {greeting}"
 
 
@@ -274,7 +274,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     cfg = tc.load_tenant(TENANT_ID)
-    print(cfg["greeting"].format(business_name=cfg["business_name"]))
+    print(greeting_for(cfg))
     print("\nType exit/quit to exit.\n")
 
     session = Session(TENANT_ID, client, MODEL, caller_phone=caller)

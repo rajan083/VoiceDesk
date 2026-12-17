@@ -64,6 +64,8 @@ async def main(tenant_arg, n):
         rows.append(row)
         print(f"{i}/{len(qs)} [{q['lang']}] searched={row['searched']} right_page={row['right']} "
               f"guards={row['guards'] or '-'}")
+        if not row["right"]:
+            print(f"      wanted page {q['page']}; searched for: {call.queries_seen}")
         await asyncio.sleep(1)
     if not rows:
         sys.exit("no question completed")

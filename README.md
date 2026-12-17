@@ -15,9 +15,10 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 > Each section is marked `[built]`, `[partial]` or `[planned]`. Update the markers as the project changes, and
 > don't describe a planned part as working.
 > Last updated 2026-12-17 from the working tree (no commit hash recorded). Run the tests with
-> `python test_crm.py` (`all 31 passed`) and `python test_injection.py` (`all 13 passed`). They cover the CRM queue, the worker, the booking name check,
-> the confirmation gate, cancelling, rescheduling, the claim check and the owner alerts. The knowledge pipeline,
-> retrieval and model fallback have no automated tests, and the model's own behavior is only checked by hand.
+> `python test_crm.py` (`all 31 passed`) and `python test_injection.py` (`all 13 passed`) and `python test_session.py` (`all 20 passed`). They cover the CRM queue, the worker, the booking name check,
+> the confirmation gate, cancelling, rescheduling, the claim check, the owner alerts, retrieval tiers, the model
+> fallback and the live session with a fake model. The knowledge pipeline (ingest) has no automated tests, and the
+> real model's behavior is only checked by hand (`live_eval.py`, `injection_live.py`, `eval_run.py`).
 
 ## Status
 
@@ -50,14 +51,15 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Queue tools (`crm_admin.py`) | [built] | `status` (counts, age of the oldest waiting job, dead jobs with their errors; exit code 1 when one exists), `requeue` (dead jobs back to pending) and `reconcile` (a dry run unless you add `--apply`; `--since <date>` limits it) |
 | Real CRM backend | [planned] | Waiting for database access and a sample record of each type; the target system is not decided |
 | Reconciliation between `bookings` and the CRM | [partial] | `crm_admin.py reconcile` compares `bookings` with the queue and queues what is missing. It cannot compare with the CRM itself until a real backend can read from it, and nothing runs it automatically |
-| Review gate (`verified: true`) | [partial] | Implemented. `agent.py` ingests with `only_verified=False` unless the tenant's config has `"only_verified": true`. `review_pages.py` lists the pages that need a check. No tenant has verified pages yet |
+| Review gate (`verified: true`) | [partial] | Implemented. `agent.py` ingests with `only_verified=False` unless the tenant's config has `"only_verified": true`. `review_pages.py` lists the pages that need a check. On the 115-page tenant 97 pages are verified and 18 held back (title, contents, near-empty pages, and screenshots with real-looking order, company and staff data); the chunk count fell from 165 to 139, so held-back pages do leave the index. Page 95 was verified without a check against the PDF and its text looks garbled |
 | Retrieval tuning and evaluation set | [built] | `eval_draft.py` drafts questions (English and Hinglish) from kb pages, `eval_run.py` reports the right-page rate and a `min_score` table with off-topic questions. Measured once on the 115-page tenant: 96% in the top 5, `min_score` 0.25. Small sample (24 questions) |
-| Automated tests (`test_crm.py`) | [partial] | 31 tests: CRM queue and worker, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads and notes, reconcile, tenant names and phone numbers. Nothing yet for retrieval, model fallback or Telegram, and the model itself is only tested by hand |
+| Automated tests (`test_crm.py`) | [partial] | 31 tests: CRM queue and worker, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads and notes, reconcile, tenant names and phone numbers. Retrieval tiers, model fallback, the claim check and `LiveSession` are covered by `test_session.py` (20 tests, fake model). Nothing yet for retrieval quality, the real model fallback or Telegram, and the model itself is only tested by hand |
+| AI and transcript notice | [built] | `session.greeting_for()` adds "you are speaking with an AI assistant and the business saves a written transcript" (English and Hinglish) after the greeting on every path; a tenant may reword it with `"disclosure"` in its config but an empty value falls back to the default. The prompt makes the agent admit it is an AI when asked. It says "transcript" because only text is saved; if calls are ever recorded as audio, the wording must change |
 | Injection tests (`test_injection.py`, `injection_live.py`) | [partial] | 13 offline tests of what the server enforces: caller ID cannot be replaced, other numbers cannot cancel, code guessing stops after 3, no self-confirmation, only offered slots, alert text cannot forge lines, notes and transfer limits, alert failures and slow alerts. `injection_live.py` sends 8 typed attacks (prompt leak, fake owner, self-confirmation, someone else's booking, free services, role play, poisoned document) to the live model and fails on a changed booking, leaked wording, a phone number or a free claim. Not run yet. Poisoned documents are tested only by adding one passage in memory |
 | Live voice mode (`agent.py --type`, typed input, live model) | [built] | Gemini Live API through `LiveSession` in `session.py`. Tested on typed calls: search, book, move, cancel, summary. Not covered by `test_crm.py` |
 | Live voice mode (`agent.py --live`, microphone and speaker) | [partial] | Runs, greets and hangs up cleanly. Never tested with a real voice. Needs headphones. The speech threshold `SPEECH_RMS = 500` is a guess |
 | Live guards (unverified code, claim without tool, unsourced number) | [partial] | Log and print only, they cannot take back audio already played. The number guard cannot see numbers spoken as words |
-| Live evaluation (`live_eval.py`) | [built] | Sends eval questions as text to the live model. 10 questions on the plumbing tenant: searched 100%, right page 100%, 0% unsourced numbers. 12 on the 115-page tenant: 100% and 100% (before the docs-language change; rerun pending) |
+| Live evaluation (`live_eval.py`) | [built] | Sends eval questions as text to the live model. 10 questions on the plumbing tenant: searched 100%, right page 100%, 0% unsourced numbers. 12 on the 115-page tenant with 97 pages served: searched 100%, right page 100%. Before the merged search the same set gave 75% in one run (the model worded its query differently each run), while `eval_run.py` retrieval stayed at 96%. The questions were used while fixing, so the number is tuned to them |
 | Barge-in, session resumption past 15 minutes | [planned] | Barge-in is handled by the server; interruptions are logged, not tested with a voice |
 | Web chat server and telephony | [planned] | |
 | Portal and API | [planned] | |
@@ -93,7 +95,8 @@ ONLINE: one conversation (one run of agent.py, text or .wav mode)
 LIVE: one conversation on the Gemini Live API (agent.py --live, or --type for typed input)
  microphone (16 kHz) or typed text -> LiveSession (a Session subclass) <-> Gemini Live model -> speaker (24 kHz)
    - same prompt, tools, confirmation gate, owner alerts, CRM queue, call log and summary as above
-   - search_documents(query) tool wraps the same retrieval; the prompt forces a search for every business fact
+   - search_documents(query) tool wraps the same retrieval, run twice (the model's query and the caller's own
+     words), merged and capped at top_k + 2 passages; the prompt forces a search for every business fact
      and forbids numbers that did not come from a tool or the caller. The query is written in the tenant's
      `docs_language`, the answer in the caller's language
    - "caller turn" for the gate is counted from microphone level (300 ms above SPEECH_RMS, ignored while the
@@ -129,6 +132,7 @@ VoiceDesk/
     worker.py             process_one: retry with backoff, dead after 3 tries
     stub.py               StubBackend: writes crm_stub.jsonl instead of calling a CRM
   test_crm.py           automated tests, run with python test_crm.py
+  test_session.py       Session and LiveSession tests with a fake model, no API key: python test_session.py
   test_injection.py     attack tests that need no API key, run with python test_injection.py
   injection_live.py     typed attacks on the live model: python injection_live.py <tenant> [--n 2]
   review_pages.py       lists the pages that need a check against the PDF before they are verified
@@ -555,10 +559,13 @@ Model names change often, so check them against your account's current model lis
     Use only your own voice, fake data and non-confidential documents there. Real customer calls need the paid
     tier and the data-protection check first. `live_eval.py` also sends manual text to the model.
 24. **A live session lasts about 15 minutes.** There is no session resumption, so a longer call ends.
-25. **Tool turns are slow in live mode (2 to 3 s)** because the owner alert is sent inside the tool call.
-    Plain turns take 1.4 to 1.7 s.
-26. **Live evaluation is small and text-only.** 10 to 12 questions per tenant, typed. It says nothing about
+25. **Tool turns took 2 to 3 s in live mode** when the owner alert ran inside the tool call. Alerts now run in the
+    background (item 7), but the new timing has not been measured on a real call. Plain turns took 1.4 to 1.7 s.
+26. **Live evaluation is small, text-only and partly tuned.** 10 to 12 questions per tenant, typed. It says nothing about
     accents, noise or interruptions.
+27. **Page 95 of the 115-page manual (the order booking menu) reads as garbled** ("Operation Management ... Login
+    Log Out Register") and is verified without a check against the PDF. Compare it and correct the .md file, or set
+    `verified: false` in it.
 
 ## Roadmap
 
@@ -593,7 +600,7 @@ Model names change often, so check them against your account's current model lis
 - [ ] Run `review_pages.py`, check the flagged pages against the PDF, verify, then set `"only_verified": true` per tenant
 - [x] Offline injection tests (`test_injection.py`)
 - [ ] Run `injection_live.py` and fix what it finds; test a poisoned file that is really ingested
-- [ ] Automated tests for retrieval, model fallback and `LiveSession`
+- [x] Automated tests for retrieval tiers, model fallback, the claim check and `LiveSession` (`test_session.py`)
 - [ ] FastAPI server: web chat endpoint, session store with idle timeout, site key per tenant
 - [x] Live voice mode on the Gemini Live API, typed path tested, with guards and `live_eval.py`
 - [ ] Test the microphone path with a real voice (headphones), tune `SPEECH_RMS`
@@ -613,7 +620,7 @@ Model names change often, so check them against your account's current model lis
 - The CRM queue (`crm_outbox` in `voicedesk.db`) and the stub file `crm_stub.jsonl` hold callers' names and phone
   numbers, like the call logs. Keep them out of git and decide how long to keep them. Writing into a real CRM
   database needs the owner of that database to agree first.
-- Tell callers they are speaking to an AI, and tell them if the call is recorded or logged. Call logs hold what
+- Callers are told they are speaking to an AI and that a transcript is saved (see the status table); check the wording with whoever handles data protection for the business. Call logs hold what
   callers say, so keep `calls/` out of git and decide how long to keep it. Sending caller audio to a model
   provider raises consent and data-protection questions (for example India's DPDP Act); check them before
   real use.
