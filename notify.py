@@ -1,4 +1,4 @@
-"""notify.py - owner alerts and customer confirmations (outbox, Telegram, email, WhatsApp). Recipients come from the server, never the model."""
+"""notify.py - owner alerts and customer confirmations (outbox, Telegram). Recipients come from the server, never the model."""
 
 import os, re, json, logging
 import tenant_config as tc
@@ -12,7 +12,7 @@ def _clean(s, n=200):                      # model-written or caller-written tex
 
 def _post(url, data, headers=None):
     req = urllib.request.Request(url, data=data, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.urlopen(req, timeout=4) as r:
         return r.status
 
 def send(channel, to, body):

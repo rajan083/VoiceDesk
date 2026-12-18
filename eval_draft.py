@@ -84,4 +84,5 @@ def main():
     print(f"\n{n} questions written to {path}")
     print("Open it, delete the bad lines (unclear, not answerable, unnatural Hinglish), save.")
 
-main()
+if __name__ == "__main__":
+    main()

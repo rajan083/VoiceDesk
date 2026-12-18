@@ -47,9 +47,6 @@ for q in qs:
     c = run(q, "concept", -1.0)
     w = run(q, "raw", -1.0)
     s = run(q, "concept", MIN_SCORE) or run(q, "raw", MIN_SCORE)
-    if not shown:
-        shown = True
-        print("DEBUG first hit:", repr((c or w or [None])[0])[:300], "\n")
     rows.append((q, c, w, s))
 
 def pct(n): return f"{100 * n / len(rows):.0f}%"

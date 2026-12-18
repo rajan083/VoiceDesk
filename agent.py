@@ -1,4 +1,4 @@
-import asyncio, logging, os, queue, sys, threading, time
+import asyncio, logging, os, queue, sys, threading, time, wave
 
 from dotenv import load_dotenv
 load_dotenv()                      # first, so every module below sees the .env values
@@ -256,6 +256,20 @@ def live_call(tenant_id, caller=None, typed=False):
         print("\nHanging up...")
         hang_up(call)
 
+def play_wav(path):
+    """Play a 16-bit WAV and wait for it to finish. Never raises: no speaker must not break a call."""
+    try:
+        import numpy as np, sounddevice as sd
+        with wave.open(path, "rb") as w:
+            if w.getsampwidth() != 2:
+                raise ValueError("only 16-bit WAV is supported")
+            rate, channels = w.getframerate(), w.getnchannels()
+            data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).reshape(-1, channels)
+        sd.play(data, rate)
+        sd.wait()
+    except Exception:
+        log.exception("could not play %s", path)
+
 
 if __name__ == "__main__":
     logging.basicConfig(filename="voicedesk.log", level=logging.INFO,
@@ -293,8 +307,7 @@ if __name__ == "__main__":
                     print("Response: Sorry, I'm having trouble right now. Please try again in a moment.\n")
                     continue
                 print(f"Heard: {heard}\nResponse: {reply}")
-                if sys.platform == "win32":
-                    os.startfile("reply.wav")
+                play_wav("reply.wav")
                 continue
             try:
                 reply, hits = session.turn(q)

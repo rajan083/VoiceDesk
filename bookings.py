@@ -74,23 +74,28 @@ def book(tenant_id, cfg, slot_local_iso, caller_name, phone=None, service=None, 
     return {"ok": True, "code": code, "when": want.strftime("%a %d %b, %I:%M %p")}
 
 
-def cancel(tenant_id, code, phone, now=None):
-    code= (code or "").strip().upper()
+def cancel(tenant_id, code, phone, now=None, dry_run=False):
+    code = (code or "").strip().upper()
     if not phone:
-        return {"ok": False, "error" : "booking_not_found"}
-    now_utc= _utc(now or datetime.now(ZoneInfo("UTC")))
+        return {"ok": False, "error": "booking_not_found"}
+    now_utc = _utc(now or datetime.now(ZoneInfo("UTC")))
     with db() as c:
-        row= c.execute(
-            "SELECT start_utc FROM bookings WHERE tenant_id=? AND code=? AND caller_phone=? AND status='booked' AND start_utc > ?", (tenant_id, code, phone, now_utc)).fetchone()
+        row = c.execute(
+            "SELECT start_utc FROM bookings WHERE tenant_id=? AND code=? AND caller_phone=? "
+            "AND status='booked' AND start_utc > ?", (tenant_id, code, phone, now_utc)).fetchone()
         if row is None:
-            return {"ok":False, "error": "booking_not_found"}
-        cur = c.execute("UPDATE bookings SET status='cancelled' WHERE tenant_id=? AND code=? AND status='booked'", (tenant_id, code))
+            return {"ok": False, "error": "booking_not_found"}
+        result = {"ok": True, "code": code, "start_utc": row[0]}
+        if dry_run:
+            return result                      # it exists and is this caller's; nothing is changed
+        cur = c.execute("UPDATE bookings SET status='cancelled' WHERE tenant_id=? AND code=? "
+                        "AND status='booked'", (tenant_id, code))
         if cur.rowcount != 1:
             return {"ok": False, "error": "booking_not_found"}
-    return {"ok": True, "code": code, "start_utc": row[0]}
+    return result
 
 
-def reschedule(tenant_id, cfg, code, phone, new_slot_local_iso, now=None):
+def reschedule(tenant_id, cfg, code, phone, new_slot_local_iso, now=None, dry_run=False):
     code = (code or "").strip().upper()
     if not phone:
         return {"ok": False, "error": "booking_not_found"}
@@ -111,6 +116,8 @@ def reschedule(tenant_id, cfg, code, phone, new_slot_local_iso, now=None):
                 (tenant_id, code, phone, now_utc)).fetchone()
             if old is None:
                 return {"ok": False, "error": "booking_not_found"}
+            if dry_run:
+                return {"ok": True}
             c.execute("UPDATE bookings SET status='cancelled' WHERE tenant_id=? AND code=? AND status='booked'",
                       (tenant_id, code))
             c.execute("INSERT INTO bookings(tenant_id,start_utc,caller_name,caller_phone,service,notes,code)"

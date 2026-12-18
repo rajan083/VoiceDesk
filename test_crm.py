@@ -80,6 +80,7 @@ def book_tool(state=None):
 
 def fresh_db(name):
     """Point bookings at a throwaway database file that starts empty."""
+    gc.collect() 
     if os.path.exists(name):
         os.remove(name)
     bookings.DB = name
@@ -349,7 +350,12 @@ def test_reschedule_tool_waits_for_confirmation():
     reset()
     calls = []
     orig = session.bookings.reschedule
-    session.bookings.reschedule = lambda *a, **k: calls.append(a) or {"ok": False, "error": "slot_not_available"}
+    def fake_reschedule(*a, **k):
+        if k.get("dry_run"):
+            return {"ok": True}
+        calls.append(a)
+        return {"ok": False, "error": "slot_not_available"}
+    session.bookings.reschedule = fake_reschedule
     state = new_state()
     try:
         move = tool("reschedule_booking", state)
@@ -361,6 +367,58 @@ def test_reschedule_tool_waits_for_confirmation():
     finally:
         session.bookings.reschedule = orig
     assert queue_count() == 0
+
+
+def test_reschedule_with_a_bad_code_or_slot_is_refused_before_confirming():
+    import session
+    orig = session.bookings.reschedule
+    try:
+        for err in ("booking_not_found", "slot_not_available"):
+            reset()
+            state = new_state()
+            session.bookings.reschedule = lambda *a, _e=err, **k: {"ok": False, "error": _e}
+            out = tool("reschedule_booking", state)("1JH3J2", "2030-01-07T11:00")
+            assert out == {"ok": False, "error": err}
+            assert state["staged"] is None
+    finally:
+        session.bookings.reschedule = orig
+
+
+def test_unknown_codes_share_one_attempt_limit_across_cancel_and_reschedule():
+    import session
+    reset()
+    saved = (session.bookings.cancel, session.bookings.reschedule)
+    session.bookings.cancel = lambda *a, **k: {"ok": False, "error": "booking_not_found"}
+    session.bookings.reschedule = lambda *a, **k: {"ok": False, "error": "booking_not_found"}
+    try:
+        t = all_tools(new_state())
+        assert t["cancel_booking"]("AAAAA1")["error"] == "booking_not_found"
+        assert t["reschedule_booking"]("BBBBB2", "2030-01-07T11:00")["error"] == "booking_not_found"
+        assert t["cancel_booking"]("CCCCC3")["error"] == "booking_not_found"
+        assert t["reschedule_booking"]("DDDDD4", "2030-01-07T11:00")["error"] == "too_many_attempts"
+        assert t["cancel_booking"]("EEEEE5")["error"] == "too_many_attempts"
+    finally:
+        session.bookings.cancel, session.bookings.reschedule = saved
+
+
+def test_reschedule_dry_run_changes_nothing():
+    orig_db = bookings.DB
+    fresh_db("test_resched_dry.db")
+    try:
+        old = bookings.book("demo", CFG, "2030-01-07T10:00", "Asha Rao", PHONE, "pipe repair", now=NOW)
+        bookings.book("demo", CFG, "2030-01-07T12:00", "Om Rao", "+911111111111", now=NOW)
+        dry = dict(now=NOW, dry_run=True)
+        assert bookings.reschedule("demo", CFG, old["code"], PHONE, "2030-01-07T11:00", **dry)["ok"] is True
+        free = bookings.free_slots("demo", CFG, date(2030, 1, 7), NOW)
+        assert SLOT not in free and SLOT2 in free          # old slot still held, new slot not taken
+        assert bookings.reschedule("demo", CFG, "1JH3J2", PHONE, "2030-01-07T11:00", **dry) == \
+            {"ok": False, "error": "booking_not_found"}
+        assert bookings.reschedule("demo", CFG, old["code"], PHONE, "2030-01-07T12:00", **dry) == \
+            {"ok": False, "error": "slot_not_available"}
+        assert bookings.reschedule("demo", CFG, old["code"], "+910000000000", "2030-01-07T11:00", **dry)["ok"] is False
+    finally:
+        bookings.DB = orig_db
+
 
 def test_owner_is_told_when_a_booking_moves_or_is_cancelled():
     import session
@@ -410,7 +468,26 @@ def test_codes_are_issued_and_retired_by_the_tools():
     finally:
         session.bookings.cancel = orig
     assert state["live"] == set() and "ZZ99ZZ" in state["codes"]
-    
+
+
+def test_booking_without_a_phone_still_registers_its_code():
+    import session
+    reset()
+    taken = []
+    state = new_state()
+    book = {t.__name__: t for t in session.make_tools(
+        "demo", {"timezone": "Asia/Kolkata"}, None, FakeLog(),
+        require_phone=False, state=state)}["book_appointment"]
+    with stub_booking(taken):
+        assert book("2026-12-14T10:30", "Rajan") == {"ok": False, "error": "confirm_required"}
+        state["turn"] = 2
+        out = book("2026-12-14T10:30", "Rajan")
+    assert out["ok"] is True and len(taken) == 1
+    assert state["live"] == {"ZZ99ZZ"}
+    assert session._bad_codes("Your code is ZZ99ZZ.", state["live"] | state["codes"], "") == []
+    assert queue_count() == 0              # no number, so nothing is mirrored to the CRM
+
+
 @contextmanager
 def stub_owner_messages():
     import session
@@ -430,8 +507,11 @@ def test_cancel_tool_waits_for_confirmation():
     state = new_state()
     seen = []
     orig = session.bookings.cancel
-    session.bookings.cancel = lambda *a, **k: seen.append(a) or {
-        "ok": True, "code": "AB12CD", "start_utc": "2030-01-07T04:30Z"}
+    def fake_cancel(*a, **k):
+        if not k.get("dry_run"):               # the existence check must not count as a cancel
+            seen.append(a)
+        return {"ok": True, "code": "AB12CD", "start_utc": "2030-01-07T04:30Z"}
+    session.bookings.cancel = fake_cancel
     try:
         cancel = tool("cancel_booking", state)
         assert cancel("AB12CD") == {"ok": False, "error": "confirm_required"}
@@ -442,7 +522,33 @@ def test_cancel_tool_waits_for_confirmation():
     finally:
         session.bookings.cancel = orig
 
+def test_cancel_with_an_unknown_code_is_refused_before_confirming():
+    import session
+    reset()
+    state = new_state()
+    orig = session.bookings.cancel
+    session.bookings.cancel = lambda *a, **k: {"ok": False, "error": "booking_not_found"}
+    try:
+        out = tool("cancel_booking", state)("1JH3J2")
+    finally:
+        session.bookings.cancel = orig
+    assert out == {"ok": False, "error": "booking_not_found"}
+    assert state["staged"] is None
 
+
+def test_cancel_dry_run_changes_nothing():
+    orig_db = bookings.DB
+    fresh_db("test_cancel_dry.db")
+    try:
+        out = bookings.book("demo", CFG, "2030-01-07T10:00", "Asha Rao", PHONE, now=NOW)
+        assert bookings.cancel("demo", out["code"], PHONE, now=NOW, dry_run=True)["ok"] is True
+        assert SLOT not in bookings.free_slots("demo", CFG, date(2030, 1, 7), NOW)    # still booked
+        assert bookings.cancel("demo", "1JH3J2", PHONE, now=NOW, dry_run=True)["ok"] is False
+        assert bookings.cancel("demo", out["code"], "+910000000000", now=NOW, dry_run=True)["ok"] is False
+    finally:
+        bookings.DB = orig_db
+        
+        
 def test_lead_is_deduplicated_by_need():
     reset()
     L = ("demo", "c1", "Rajan", "quote for a new drain", "Panchkula", "evening", PHONE)
@@ -587,6 +693,13 @@ def test_phone_number_length_is_checked():
             assert False, f"{bad} accepted"
         except ValueError:
             pass
+
+
+def test_availability_is_summarized_in_ranges():
+    from session import _ranges
+    assert _ranges(["12:30", "13:00", "13:30", "15:00"], 30) == ["12:30-13:30", "15:00"]
+    assert _ranges([], 30) == []
+
 
 
 if __name__ == "__main__":
