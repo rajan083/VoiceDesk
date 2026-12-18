@@ -20,7 +20,5 @@ calls/*
 !calls/.gitkeep
 
 review_pages.py
-test_injection.py
-live_injection.py
 test_session.py
 
