@@ -542,13 +542,13 @@ class Session:
 LIVE_RULES = (
     " This is a live voice call and there is no <context> block: wherever the rules above mention the context, "
     "use what search_documents returns instead. For ANY question about the business (what it does, services, "
-    "prices, opening hours, locations, how its product works), first call to prices, locations, how its product works), "
-    "first call search_documents with the caller's question, then answer using only the passages it returns."
-    " Never answer such a question from memory or a guess, and never say that you are searching. "
-    "If it returns nothing relevant, say you don't know and offer to take a message. "
-    "Never state a time, price, hour or number unless it came from a tool result in this turn, from the working hours"
-    " stated above, or from the caller. Questions about working hours are answered from that text, without searching.. "
-    "Reply in the caller's language (English, Hindi or Hinglish), in one or two short sentences."
+    "prices, locations, how its product works), first call search_documents with the caller's question, then "
+    "answer using only the passages it returns. Never answer such a question from memory or a guess, and never "
+    "say that you are searching. If it returns nothing relevant, say you don't know and offer to take a message. "
+    "Never state a time, price, hour or number unless it came from a tool result in this turn, from the working "
+    "hours stated above, or from the caller. Questions about working hours are answered from that text, without "
+    "searching; if no working hours are stated above, search for them. Reply in the caller's language (English, "
+    "Hindi or Hinglish), in one or two short sentences."
 )
 SPOKEN_CLAIM_RE = re.compile(r"\b(booked|scheduled|cancel+ed|rescheduled)\b|book kar di|cancel kar di|"
                              r"reschedule kar di", re.I)
