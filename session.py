@@ -118,17 +118,30 @@ def _real_name(caller_name=None):
         return False
     return True
 
+def _norm(s):
+    """Compare free text loosely: case, spacing and punctuation don't count."""
+    return re.sub(r"\W+", " ", (s or "").lower()).strip()
+
 CODE_RE = re.compile(r"\b(?=[0-9A-F]*\d)[0-9A-F]{6}\b")
+
 CLAIM_FALLBACK = "Sorry, I could not confirm that. Let me check your booking again."
-CLAIM_FIX = ("System check: your last reply included a confirmation code that no tool returned. Do not say "
-             "anything was booked, moved or cancelled unless a tool returned ok. Tell the caller only what the "
-             "tools actually returned, and offer to check again.")
+
+CLAIM_FIX = ("System check: your last reply included a confirmation code, or said a booking was made, moved or "
+             "cancelled, that no tool returned in this turn. Do not say anything was booked, moved or cancelled "
+             "unless a tool returned ok. Tell the caller only what the tools actually returned, and offer to "
+             "check again.")
 
 
 def _bad_codes(reply, allowed, said_text):
     """Codes in the reply that no tool issued (or issued earlier and still valid) and the caller never said."""
     said = set(CODE_RE.findall((said_text or "").upper()))
     return [c for c in CODE_RE.findall(reply or "") if c not in allowed and c not in said]
+
+
+def _unbacked_claim(reply, ok_tools):
+    """The reply says a booking was made, moved or cancelled, but no booking tool returned ok this turn."""
+    return bool(SPOKEN_CLAIM_RE.search(reply or "")) and not (ok_tools & BOOKING_TOOLS)
+
 
 def _local_iso(start_utc, tz):
     d = datetime.fromisoformat(start_utc.replace("Z", "+00:00"))
@@ -204,6 +217,11 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             state["codes"].add(code)
             state["live"].add(code)
 
+    def _ok(name):         # a booking tool really succeeded this turn; the claim check reads this
+        if state is not None:
+            state.setdefault("ok_tools", set()).add(name)
+    
+    
     def _retire(code):     # a code that no longer works; still fine to mention in the same turn
         if state is not None and code:
             state["codes"].add(code)
@@ -308,6 +326,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
         if key in booked:
             log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name},
                     result={**booked[key], "cached": True})
+            _ok("book_appointment")
             return booked[key]
         
         contact = _contact(caller_phone, phone)
@@ -317,6 +336,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name}, result=out)
             return out
         
+        model_notes=notes
         if address:
             notes = f"Address: {address}. {notes}".strip()  
             # keeps bookings.py unchanged
@@ -325,7 +345,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name}, result=out)
             return out
         
-        if _needs_confirm(key):
+        if _needs_confirm(key + (_norm(service), _norm(address))):
             out = {"ok": False, "error": "confirm_required"}
             log.add("tool", "book_appointment", args={"start": start, "caller_name": caller_name}, result=out)
             return out
@@ -341,10 +361,11 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             if contact:
                 enqueue_booking(tenant_id, log.id, start, sch["timezone"], caller_name, contact, service, out["code"], )
             sent = _alert(log, pending, notify.booking_alerts, tenant_id, out, start, caller_name, service,
-                          caller_phone, address, contact)        # {} when queued: the customer part is unknown
+                          caller_phone, address, contact, model_notes)        # {} when queued: the customer part is unknown
             out = {**out, "confirmation_sent": bool(sent.get("customer", {}).get("delivered"))}
             booked[key] = out
             log.add("tool", "book_result", result=out)
+            _ok("book_appointment")
         return out
     
     cancels= {"failed": 0}
@@ -368,6 +389,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             if out.get("ok"):
                 _retire(out["code"])
                 _forget(out["code"])
+                _ok("cancel_booking")
                 enqueue_cancel(tenant_id, log.id, out["code"], out["start_utc"])
                 _alert(log, pending, notify.change_alert, tenant_id, "cancelled",
                        _local_iso(out["start_utc"], sch["timezone"]), out["code"],
@@ -410,6 +432,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             _retire(out["old_code"])
             _forget(out["old_code"])
             _issue(out["code"])
+            _ok("reschedule_booking")
             enqueue_cancel(tenant_id, log.id, out["old_code"], out["old_start_utc"])
             enqueue_booking(tenant_id, log.id, new_start, sch["timezone"],
                             out["caller_name"], contact, out["service"], out["code"])
@@ -426,7 +449,7 @@ class Session:
     def __init__(self, tenant_id, client, model, voice=False, caller_phone=None, transfer=None):
         self.tenant_id, self.client, self.model = tenant_id, client, model
         self.caller_phone = caller_phone
-        self.state = {"turn": 0, "staged": None, "codes": set(), "live": set(), "alerts": []}
+        self.state = {"turn": 0, "staged": None, "codes": set(), "live": set(), "alerts": [], "ok_tools": set()}
         self._said = ""
         self.cfg = tc.load_tenant(tenant_id)
         self.log = CallLog(tenant_id)
@@ -479,6 +502,7 @@ class Session:
         self.log.add("caller", question)
         self.state["turn"] +=1
         self.state["codes"].clear()
+        self.state.setdefault("ok_tools", set()).clear()
         self._said += " " + question
         msg = f"<context>\n{ctx}\n</context>\n\nCaller: {question}"
         if voice:
@@ -496,16 +520,20 @@ class Session:
                 self.model_idx += 1                      # stays on the new model for the rest of the call
                 self.chat = self.client.chats.create(model=self.models[self.model_idx],
                                                      config=self._config, history=before)
-        def _bad():
+        def _codes():
             return _bad_codes(reply, self.state["live"] | self.state["codes"], self._said + " " + ctx)
 
-        if _bad():
-            self.log.add("guard", "unverified_code", codes=_bad(), reply=reply)
+        def _claim():
+            return _unbacked_claim(reply, self.state.get("ok_tools", set()))
+
+        if _codes() or _claim():
+            self.log.add("guard", "unverified_code" if _codes() else "claim_without_tool",
+                         codes=_codes(), reply=reply)
             try:
                 reply = self.chat.send_message(CLAIM_FIX).text
             except Exception:
                 reply = CLAIM_FALLBACK
-            if _bad():
+            if _codes() or _claim():
                 reply = CLAIM_FALLBACK
                 
         self.log.add("agent", reply, sources=[h["source"] for h in hits])
@@ -550,8 +578,8 @@ LIVE_RULES = (
     "searching; if no working hours are stated above, search for them. Reply in the caller's language (English, "
     "Hindi or Hinglish), in one or two short sentences."
 )
-SPOKEN_CLAIM_RE = re.compile(r"\b(booked|scheduled|cancel+ed|rescheduled)\b|book kar di|cancel kar di|"
-                             r"reschedule kar di", re.I)
+SPOKEN_CLAIM_RE = re.compile(r"(?<!already )(?<!fully )\b(booked|scheduled|cancel+ed|rescheduled)\b|"
+                             r"book kar di|cancel kar di|reschedule kar di", re.I)
 BOOKING_TOOLS = {"book_appointment", "reschedule_booking", "cancel_booking"}
 _MONTHS = ("January|February|March|April|May|June|July|August|September|October|November|December")
 _DATE_RE = re.compile(rf"\b(?:{_MONTHS})\s+\d{{1,2}}(?:st|nd|rd|th)?\b|"

@@ -67,10 +67,14 @@ NEG = ["What's the weather like in Mumbai today?", "Can you recommend a good bir
        "Do you repair laptops?", "Who won the cricket match yesterday?", "How do I reset my phone password?",
        "Aaj Mumbai mein mausam kaisa hai?", "Mujhe ek acchi shaadi ki jagah batao",
        "Kya aap laptop repair karte ho?", "Kal cricket match kaun jeeta?", "Mera phone ka password kaise reset karun?"]
+
 neg_scores = []
 for n in NEG:
-    h = rag.search(tenant, n, top_k=1, min_score=-1.0, tier="raw") or []
-    neg_scores.append((score(h[0]) if h else None) or 0.0)
+    best = 0.0
+    for tier in ("concept", "raw"):                     # a call tries concept first, then raw
+        h = rag.search(tenant, n, top_k=1, min_score=-1.0, tier=tier) or []
+        best = max(best, (score(h[0]) if h else None) or 0.0)
+    neg_scores.append(best)
 
 def right_score(r):
     i = rank(r[2], r[0])

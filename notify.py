@@ -50,10 +50,11 @@ def _when(start):
     except ValueError:
         return _clean(start, 16)
     
-def booking_alerts(tenant_id, out, start, caller_name, service, caller_phone, address="", contact_phone=""):
+def booking_alerts(tenant_id, out, start, caller_name, service, caller_phone, address="", contact_phone="", notes=""):
     cfg = tc.load_tenant(tenant_id)
     n = cfg.get("notify") or {}
     biz = cfg["business_name"]
+    notes_line = f"Notes: {_clean(notes, 200)}\n" if _clean(notes) else ""
     if cfg.get("require_phone", True) and not (caller_phone or contact_phone):
         return {"owner": {"ok": False, "error": "phone_required"}}      # second lock: never send without a number
     code, when = out.get("code"), _when(start)
@@ -71,6 +72,7 @@ def booking_alerts(tenant_id, out, start, caller_name, service, caller_phone, ad
             f"When: {when}\n"
             f"Service: {_clean(service, 60) or 'not given'}\n"
             f"Address: {_clean(address, 150) or 'not given'}\n"
+            f"{notes_line}"
             f"Phone: {who}\n"
             f"Code: {code}")
     return res

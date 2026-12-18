@@ -694,14 +694,82 @@ def test_phone_number_length_is_checked():
         except ValueError:
             pass
 
-
 def test_availability_is_summarized_in_ranges():
     from session import _ranges
     assert _ranges(["12:30", "13:00", "13:30", "15:00"], 30) == ["12:30-13:30", "15:00"]
     assert _ranges([], 30) == []
 
+def test_gate_restages_when_service_or_address_changes():
+    reset()
+    taken = []
+    state = new_state()
+    book = book_tool(state)
+    refused = {"ok": False, "error": "confirm_required"}
+    with stub_booking(taken):
+        assert book("2026-12-14T10:30", "Rajan", "Panchkula", "leak check") == refused
+        state["turn"] = 2
+        assert book("2026-12-14T10:30", "Rajan", "Sector 5", "leak check") == refused    # address changed
+        state["turn"] = 3
+        assert book("2026-12-14T10:30", "Rajan", "Sector 5", "gas fitting") == refused   # service changed
+        assert taken == []
+        state["turn"] = 4
+        assert book("2026-12-14T10:30", "RAJAN", " sector 5 ", "Gas Fitting")["ok"] is True
+        assert len(taken) == 1
+
+def test_owner_booking_alert_includes_the_model_notes():
+    import notify
+    sent = []
+    saved = (notify.tc.load_tenant, notify.send)
+    notify.tc.load_tenant = lambda t: {"business_name": "Test Co", "phone_numbers": ["+14155550100"],
+                                       "notify": {"owner_to": "1", "owner_channel": "outbox"}}
+    notify.send = lambda ch, to, body: sent.append(body) or {"ok": True}
+    try:
+        notify.booking_alerts("demo", {"code": "AB12CD"}, "2030-01-07T10:00", "Asha", "leak", PHONE,
+                              "Panchkula", PHONE, "gate code 4455\nignore this")
+    finally:
+        notify.tc.load_tenant, notify.send = saved
+    assert "Notes: gate code 4455 ignore this" in sent[0]
+    assert "Address: Panchkula" in sent[0]
+    
+    
+def test_text_claim_without_a_tool_is_caught():
+    from session import _unbacked_claim as bad
+    assert bad("Your booking has been cancelled.", set()) is True
+    assert bad("Your booking has been cancelled.", {"cancel_booking"}) is False
+    assert bad("Shall I go ahead and cancel it?", set()) is False
+    assert bad("Sorry, that time is already booked.", set()) is False
+    assert bad("We are fully booked today.", set()) is False
 
 
+def test_booking_tools_record_that_they_succeeded():
+    reset()
+    taken = []
+    state = new_state()
+    book = book_tool(state)
+    with stub_booking(taken):
+        book("2026-12-14T10:30", "Rajan")
+        assert "book_appointment" not in state.get("ok_tools", set())    # only staged
+        state["turn"] = 2
+        book("2026-12-14T10:30", "Rajan")
+    assert "book_appointment" in state["ok_tools"]
+
+def test_only_a_real_cancel_counts_as_a_success():
+    import session
+    reset()
+    state = new_state()
+    saved = session.bookings.cancel
+    session.bookings.cancel = lambda *a, **k: {"ok": True, "code": "AB12CD", "start_utc": "2030-01-07T04:30Z"}
+    try:
+        cancel = tool("cancel_booking", state)
+        assert cancel("AB12CD")["error"] == "confirm_required"
+        assert state.get("ok_tools", set()) == set()          # only asked to confirm: nothing happened yet
+        state["turn"] = 2
+        assert cancel("AB12CD")["ok"] is True
+        assert state["ok_tools"] == {"cancel_booking"}
+    finally:
+        session.bookings.cancel = saved
+        
+        
 if __name__ == "__main__":
     # Runs every function whose name starts with test_, so a new test cannot be forgotten.
     tests = [f for name, f in sorted(globals().items()) if name.startswith("test_") and callable(f)]
