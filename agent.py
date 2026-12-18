@@ -153,7 +153,6 @@ def _greeting_text(call):
     greeting = greeting_for(call.cfg)
     return f"The caller has just connected. Say this greeting, word for word, and nothing else: {greeting}"
 
-
 async def run_live(call):
     import sounddevice as sd
     loop = asyncio.get_running_loop()

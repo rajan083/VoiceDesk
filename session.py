@@ -14,8 +14,7 @@ _log = logging.getLogger("voicedesk.session")
 # Said right after the greeting on every call. A tenant can replace the wording with "disclosure" in its config,
 # but not switch it off: an empty value falls back to this text. "Transcribed" is exact: the call log is text.
 DISCLOSURE = ("Please note: you are speaking with an AI assistant, and the business saves a written transcript of "
-              "this call. Dhyan dijiye: aap ek AI assistant se baat kar rahe hain, aur business is call ka "
-              "transcript save karta hai.")
+              "this call.")
 AI_RULE = (" You are an AI assistant, not a human. If the caller asks whether they are talking to a person, a "
            "human or a robot, say plainly that you are an AI assistant. Never claim to be human. If asked whether "
            "the call is recorded, say the business saves a written transcript of it, never that it is private.")
@@ -25,6 +24,35 @@ def greeting_for(cfg):
     """The tenant's greeting followed by the AI and transcript notice."""
     greeting = cfg["greeting"].format(business_name=cfg["business_name"])
     return f"{greeting} {cfg.get('disclosure') or DISCLOSURE}"
+
+_DAY_NAMES = [("mon", "Monday"), ("tue", "Tuesday"), ("wed", "Wednesday"), ("thu", "Thursday"),
+              ("fri", "Friday"), ("sat", "Saturday"), ("sun", "Sunday")]
+
+
+def _say_time(hhmm):
+    h, m = int(hhmm[:2]), int(hhmm[3:])
+    mins = "" if m == 0 else f":{m:02d}"
+    return f"{(h % 12) or 12}{mins} {'AM' if h < 12 else 'PM'}"
+
+
+def working_hours(cfg):
+    """'Monday to Friday 9 AM to 6 PM; Saturday 10 AM to 2 PM; Sunday closed', from the scheduling hours."""
+    hours = (cfg.get("scheduling") or {}).get("hours") or {}
+    if not hours:
+        return ""
+    runs = []                                    # [first day, last day, window or None]
+    for key, name in _DAY_NAMES:
+        window = tuple(hours[key]) if hours.get(key) else None
+        if runs and runs[-1][2] == window:
+            runs[-1][1] = name
+        else:
+            runs.append([name, name, window])
+    parts = []
+    for first, last, window in runs:
+        days = first if first == last else f"{first} to {last}"
+        parts.append(f"{days} {_say_time(window[0])} to {_say_time(window[1])}" if window else f"{days} closed")
+    return "; ".join(parts)
+
 
 BASE_PROMPT = (
     "You are the phone receptionist for {business}. "
@@ -267,6 +295,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             step = sch.get("slot_minutes", 30)
             out = {"ok": True, "day": day, "count": len(free), "summary": _ranges(free, step),
                    "step_minutes": step, "free": free}
+        log.add("tool", "check_availability", args={"day": day}, result=out)
         return out
 
     def book_appointment(start: str, caller_name: str, address: str = "", service: str = "",
@@ -410,6 +439,13 @@ class Session:
         if sch:
             now = dt.datetime.now(ZoneInfo(sch["timezone"]))
             system += f" Today is {now:%A %Y-%m-%d %H:%M} ({sch['timezone']})."
+            hours = working_hours(self.cfg)
+            if hours:
+                system += (f" Working hours: {hours}. When the caller asks when the business is open or what its "
+                           "working hours are, say these hours, for the weekdays and the weekend. They are correct "
+                           "even if a document says otherwise. Bookable times can be fewer, because a time must be "
+                           "free: only check_availability says which are.")
+                
             if sch.get("ask_address", True):
                 system += (" Also ask for the address where the work is needed and pass it as address."
                            " Do not call save_lead until you have the caller's name, what they need and the"
@@ -506,12 +542,13 @@ class Session:
 LIVE_RULES = (
     " This is a live voice call and there is no <context> block: wherever the rules above mention the context, "
     "use what search_documents returns instead. For ANY question about the business (what it does, services, "
-    "prices, opening hours, locations, how its product works), first call search_documents with the caller's "
-    "question, then answer using only the passages it returns. Never answer such a question from memory or a "
-    "guess, and never say that you are searching. If it returns nothing relevant, say you don't know and offer "
-    "to take a message. Never state a time, price, hour or number unless it came from a tool result in this "
-    "turn or from the caller. Reply in the caller's language (English, Hindi or Hinglish), in one or two short "
-    "sentences."
+    "prices, opening hours, locations, how its product works), first call to prices, locations, how its product works), "
+    "first call search_documents with the caller's question, then answer using only the passages it returns."
+    " Never answer such a question from memory or a guess, and never say that you are searching. "
+    "If it returns nothing relevant, say you don't know and offer to take a message. "
+    "Never state a time, price, hour or number unless it came from a tool result in this turn, from the working hours"
+    " stated above, or from the caller. Questions about working hours are answered from that text, without searching.. "
+    "Reply in the caller's language (English, Hindi or Hinglish), in one or two short sentences."
 )
 SPOKEN_CLAIM_RE = re.compile(r"\b(booked|scheduled|cancel+ed|rescheduled)\b|book kar di|cancel kar di|"
                              r"reschedule kar di", re.I)
@@ -557,7 +594,7 @@ class LiveSession(Session):
 
         def search_documents(query: str) -> dict:
             """Search this business's documents. Call it for every question about the business: what it does,
-            services, prices, opening hours, locations, how its product works. query is the caller's question."""
+            services, prices, locations, how its product works. query is the caller's question."""
             # Search with the model's query AND the caller's own words, then merge. The model words its query
             # differently from run to run, and the same question was found in one run and missed in the next.
             latest = (self.heard.strip() or self.caller_said.strip()[-300:])
