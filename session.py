@@ -368,19 +368,16 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             _ok("book_appointment")
         return out
     
-    cancels= {"failed": 0}
-
-
     def cancel_booking(code: str, phone: str = "") -> dict:
         """Cancel the caller's own booking. code is the confirmation code they were given.
         phone only if the caller's number is not already known."""
         contact = _contact(caller_phone, phone)
         if not contact:
             out = {"ok": False, "error": "phone_required"}
-        elif cancels["failed"] >= 3:
+        elif bookings.code_failures(tenant_id, contact) >= bookings.MAX_CODE_FAILURES:
             out = {"ok": False, "error": "too_many_attempts"}
         elif not bookings.cancel(tenant_id, code, contact, dry_run=True).get("ok"):
-            cancels["failed"] += 1          # no such booking for this caller: say so before asking to confirm
+            bookings.record_code_failure(tenant_id, contact)     # kept per number, so redialling does not reset it
             out = {"ok": False, "error": "booking_not_found"}
         elif _needs_confirm(("cancel", (code or "").strip().upper())):
             out = {"ok": False, "error": "confirm_required"}
@@ -395,7 +392,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
                        _local_iso(out["start_utc"], sch["timezone"]), out["code"],
                        caller_phone, contact)
             else:
-                cancels["failed"] += 1
+                bookings.record_code_failure(tenant_id, contact)
         log.add("tool", "cancel_booking", args={"code": code}, result=out)
         return out
 
@@ -410,7 +407,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             log.add("tool", "reschedule_booking", args=args, result=out)
             return out
         
-        if cancels["failed"] >= 3:                      # one limit for cancel and reschedule together
+        if bookings.code_failures(tenant_id, contact) >= bookings.MAX_CODE_FAILURES:   # one limit for both, per number
             out = {"ok": False, "error": "too_many_attempts"}
             log.add("tool", "reschedule_booking", args=args, result=out)
             return out
@@ -418,7 +415,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
         check = bookings.reschedule(tenant_id, sch, code, contact, new_start, dry_run=True)
         if not check.get("ok"):                         # unknown code or taken slot: say so before asking
             if check.get("error") == "booking_not_found":
-                cancels["failed"] += 1
+                bookings.record_code_failure(tenant_id, contact)
             log.add("tool", "reschedule_booking", args=args, result=check)
             return check
         

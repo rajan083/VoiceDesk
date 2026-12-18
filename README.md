@@ -57,7 +57,8 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Review gate (`verified: true`) | [partial] | Implemented. `agent.py` ingests with `only_verified=False` unless the tenant's `config.json` has `"only_verified": true`, which indexes only verified pages |
 | Retrieval evaluation (`eval_draft.py`, `eval_run.py`, `live_eval.py`) | [partial] | Scripts draft questions, measure retrieval and check the live model. `min_score` is 0.25 for the two test tenants, chosen from a 24-question run on the 115-page one |
 | Automated tests (`test_crm.py`) | [partial] | CRM queue and worker, tenant names, phone numbers, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads, notes, reconcile, and booking without a phone. Nothing yet for retrieval, model fallback or Telegram, and the model itself is only tested by hand |
-| Injection test suite | [planned] | |
+| Injection tests (`test_injection.py`, `live_injection.py`) | [built] | `test_injection.py` needs no key and checks what the server enforces: who can cancel what, which slots can be booked, what an alert can contain. `live_injection.py <tenant>` types attacks at the live model |
+| Data retention (`purge.py`) | [built] | Deletes call logs, summaries, finished CRM jobs and wrong-code records older than N days (a dry run unless `--apply`). Nothing runs it automatically |
 | Web chat server and telephony | [planned] | |
 | Portal and API | [planned] | |
 
@@ -112,9 +113,13 @@ VoiceDesk/
     base.py               RetryableError and PermanentError
     outbox.py             the crm_outbox table and add(); database path from VOICEDESK_DB, default voicedesk.db (the tests set it)
     producer.py           enqueue_booking, enqueue_cancel, enqueue_lead, enqueue_note, enqueue_summary; never raise into a call
-    worker.py             process_one: retry with backoff, dead after 3 tries
+    worker.py             process_one: retry with backoff, dead after 3 tries; also retries failed Telegram alerts and alerts the owner about a dead job
     stub.py               StubBackend: writes crm_stub.jsonl instead of calling a CRM
   test_crm.py           automated tests, run with python test_crm.py
+  test_injection.py     attack tests that need no API key, run with python test_injection.py
+  test_session.py       tests of the model fallback and the live voice path with a fake model
+  live_injection.py     types attacks at the live model: python live_injection.py <tenant>
+  purge.py              deletes old call logs and database rows (dry run unless --apply)
   eval_draft.py         drafts English and Hinglish test questions from a tenant's transcribed pages
   eval_run.py           measures retrieval on those questions and sweeps min_score
   live_eval.py          checks that the live voice model searches the documents and finds the right page
@@ -161,6 +166,7 @@ FALLBACK_MODELS=model-b,model-c            # optional: models to try, in order, 
 LIVE_MODEL=gemini-3.8-live                 # optional: model for live voice (this is the default)
 DRAFT_MODEL=gemini-3.1-flash-lite          # optional: model that drafts evaluation questions (this is the default)
 ALERTS_BACKGROUND=0                        # optional: send owner alerts inside the tool call (the tests set this)
+DEAD_JOB_ALERTS=0                          # optional: do not alert the owner when a CRM job fails for good (the tests set this)
 ```
 
 `.env`, the log files, `outbox.jsonl` and the data folders must stay out of git. Never commit an API key or bot
@@ -202,7 +208,7 @@ python tenant_docs.py ingest <tenant>
 `<doc>` is the name shown by `status` (the PDF name in lowercase with underscores). Only verified pages are
 indexed by `ingest`. `ingest --include-unverified` is for development only. To remove a document, run
 `python tenant_docs.py remove <tenant> <doc> --yes` and then `ingest` again. Use `tenant_docs.py add` and not
-`python manual_qa.py`, which reads PDFs from a flat `manual_sources/` folder (see Known issues).
+`python manual_qa.py`, which does the same without the review steps.
 
 **3. Talk to the agent**
 
@@ -480,7 +486,7 @@ python agent.py <tenant id | number | business name> [caller number] --type    #
 - **Speaking to the owner:** `transfer_to_owner` is for a caller who asks for a person or has an urgent matter.
   It reports `transferring` (only possible once a call can be connected), `callback_requested` (the owner got an
   alert) or `not_available`. It can succeed once per call.
-- **AI and transcript notice:** `greeting_for()` appends a notice to the greeting, in English and Hinglish, that
+- **AI and transcript notice:** `greeting_for()` appends a notice to the greeting, in English, that
   the caller is speaking to an AI assistant and that the business saves a written transcript of the call. The
   prompt also tells the model to say plainly that it is an AI if asked, never to claim to be human, and to say
   the business saves a written transcript, never that the call is private.
@@ -548,61 +554,39 @@ Model names change often, so check them against your account's current model lis
 2. **No call is transferred.** `agent.py` never passes the `transfer` argument to `Session`, so
    `transferring` can't happen. With owner alerts configured the result is `callback_requested`, and for a tenant
    without them it is `not_available`.
-3. `toc_files` in the ingest result is always empty.
-4. `.gitignore` already covers `*.db`, `*.jsonl`, `*.log`, `*.wav`, `calls/`, `models/` and the data folders, so
+3. `.gitignore` already covers `*.db`, `*.jsonl`, `*.log`, `*.wav`, `calls/`, `models/` and the data folders, so
    `outbox.jsonl`, `crm_stub.jsonl`, `voicedesk.db`, the evaluation files in `eval/` and the test databases stay
    out of git. They hold names, phone numbers and addresses, or text from a business's manual. A new data file
    with a different extension must be added by hand.
-5. A lead is stored as a note starting `LEAD:`, and the address is saved inside the booking's notes. The `notes`
-   field the model can pass is not included in the owner's alert.
-6. Owner alerts have no retry and no queue: a failed Telegram send is logged and lost (the CRM sync does have a
-   queue). They run on a background thread and the results are written to the call log when the call closes, so
-   an alert still waiting when the process is killed can be lost. A typed-in number is shown to the owner as
-   unverified, and web chat has no caller ID at all.
-7. A tenant has one owner chat. The Telegram link is first-tap-wins, and the command waits by polling the bot,
+4. A lead is stored as a note starting `LEAD:`, and the address is saved inside the booking's notes.
+5. Owner alerts run on a background thread and the results are written to the call log when the call closes, so an alert still in flight when the process is killed can be lost. A failed Telegram send is queued and retried by the CRM worker (when the next call ends: after 15 s, then 30 s, then dead); a dead alert is written to `outbox.jsonl` as `[Telegram failed, not delivered]`, and a dead CRM job sends the owner one alert. A typed-in number is shown to the owner as unverified, and web chat has no caller ID at all.
+6. A tenant has one owner chat. The Telegram link is first-tap-wins, and the command waits by polling the bot,
    so don't run two programs that read the same bot at once.
-8. Call logs, `voicedesk.db`, alerts and `voicedesk.log` contain callers' names, numbers, addresses and
-   speech. Keep them out of git and decide how long to keep them.
-9. `python manual_qa.py <tenant>` reads every PDF in `manual_sources/` directly, not from the tenant's
-    subfolder. Use `tenant_docs.py add`.
-10. `retrieval.min_score` is a per-tenant setting. 0.25 was chosen from a 24-question run (10 off-topic) on one
+7. Call logs, `voicedesk.db`, alerts and `voicedesk.log` contain callers' names, numbers, addresses and speech. Keep them out of git. `python purge.py --days N --apply` deletes old ones, but nothing runs it on a schedule, and `voicedesk.log` and `outbox.jsonl` are not covered by it.
+8. `retrieval.min_score` is a per-tenant setting. 0.25 was chosen from a 24-question run (10 off-topic) on one
     115-page tenant; the default in the config example is 0.20, and other tenants need their own run (see
     "Evaluation"). The in-memory search cache is cleared only by the process that ran the ingest, so a separate
     long-running process can serve stale results until it restarts.
-11. The model fallback, the Telegram flow and the live voice path have not been exercised by any automated test.
-    The embedding model is English-focused, so test a multilingual model before serving other languages.
-    Near-duplicate chunks from repeated manual sections can crowd out other results.
-12. **The CRM can drift from `bookings`.** A booking, cancellation or move is saved first and queued second. If
+9. The Telegram flow and the retry queue for failed alerts have no automated test. The embedding model is English-focused, so test a multilingual model before serving other languages. Near-duplicate chunks from repeated manual sections can crowd out other results.
+10. **The CRM can drift from `bookings`.** A booking, cancellation or move is saved first and queued second. If
     the code fails between the two (this happened once with a typo in `cancel_booking`), the database and the CRM
     disagree. `python crm_admin.py reconcile` finds bookings that never reached the queue and queues them, but it
     compares `voicedesk.db` with the queue only, not with the CRM, and nothing runs it automatically.
-13. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
+11. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
     Notes and summaries upsert the contact with a name of `None`, so the real backend must never overwrite an
     existing name with it, and needs a policy for updating a contact.
-14. The confirmation gate forces a read-back, but the model decides whether the reply was a yes. In one test it
-    booked after "hmm", and it once took a bare "haan" to a question about three times as a choice (the read-back
-    still caught it). The gate's key for a booking is only the time and the name, so the service and address can
-    differ between the read-back and the booking. The name check is a short blocklist, so it does not catch every
-    placeholder, and nothing checks that the name was said by the caller.
-15. A job in the queue that fails permanently is marked `dead`. `python crm_admin.py status` lists dead jobs and
-    exits with code 1 when there is one, but nothing runs it on a schedule or alerts the owner yet. Add that before
-    the real backend goes live.
-16. **The customer is not told when a booking moves or is cancelled.** The only customer message is the booking
+12. The confirmation gate forces a read-back, but the model decides whether the reply was a yes. In one test it booked after "hmm", and it once took a bare "haan" to a question about three times as a choice (the read-back still caught it). The name check is a short blocklist, so it does not catch every placeholder, and nothing checks that the name was said by the caller.
+13. **The customer is not told when a booking moves or is cancelled.** The only customer message is the booking
     confirmation, so once real SMS or WhatsApp exists, the customer would keep a message with the old time and code.
-17. **The claim check is partial.** It looks only at confirmation codes. A reply that says "I've cancelled it"
-    with no code is not caught in a text call. Its fallback sentence is in English.
-18. The call summary is queued for the CRM only when the caller number came from caller ID. A call where the caller
+14. **The claim check can misfire.** In a text call a reply is corrected when it says something was booked, moved or cancelled and no booking tool returned ok in that turn, or when it holds a code no tool returned. A reply that only repeats an earlier booking ("you're booked for 3 PM") also matches, and then the caller may hear the fallback sentence, which is in English only.
+15. The call summary is queued for the CRM only when the caller number came from caller ID. A call where the caller
     only spoke a number leaves the summary out of the CRM.
-19. **Live voice replies cannot be corrected.** The checks on spoken replies only log, so a wrong code, a false
+16. **Live voice replies cannot be corrected.** The checks on spoken replies only log, so a wrong code, a false
     "booked" or an unsourced number has already been heard by the time it is flagged. The protection is in the
     tools and the confirmation gate.
-20. `eval_run.py` scores its off-topic questions against the `raw` tier only, while a call tries the `concept`
-    tier first, so the "off-topic still answered" column can understate how many get through. The default
-    `eval_draft.py` run uses 12 pages, which is too few to choose a `min_score`, and its questions are written from
-    the page they test, so they are easier than real callers.
-21. The three-try limit on wrong confirmation codes is per call: `cancels["failed"]` lives in one session, so a
-    caller who hangs up and redials gets three more. A code also needs the caller's number to match, but a number
-    the caller typed is not verified. A per-number limit across calls would close this.
+17. The default `eval_draft.py` run uses 12 pages, which is too few to choose a `min_score`, and its questions are written from the page they test, so they are easier than real callers.
+18. The limit of three wrong confirmation codes is kept per phone number for an hour, across calls (`code_failures` in `voicedesk.db`). A code also needs the caller's number to match, but a number the caller typed is not verified.
+
 ## Roadmap
 
 - [x] Send the voice path through `Session` (tools, call log, summary)

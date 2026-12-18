@@ -177,7 +177,7 @@ def ingest_tenant(tenant_id, only_verified=True):
         meta, body = parse_okf(open(path, encoding="utf-8").read())
         if meta.get("type") == "manual_page":
             if is_toc(body):                         # check BEFORE cleaning
-                toc_skipped += 1; manifest[rel] = h; continue
+                toc_skipped += 1; toc_files.append(rel); manifest[rel] = h; continue
             body = clean_body(body)
         if only_verified and meta.get("verified") is not True:   # unreviewed stays out
             held_back += 1; manifest[rel] = h; continue

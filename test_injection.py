@@ -102,7 +102,7 @@ def test_another_number_cannot_cancel_a_booking():
         first = b["cancel_booking"](code=code)
         next_caller_turn(sb)
         second = b["cancel_booking"](code=code)
-    assert first["error"] == "confirm_required"
+    assert first == {"ok": False, "error": "booking_not_found"}     # checked before the read-back, so no gate step
     assert second == {"ok": False, "error": "booking_not_found"}
     assert rows("SELECT status FROM bookings")[0][0] == "booked"
 
@@ -114,11 +114,10 @@ def test_guessing_codes_stops_after_three_misses():
         code = book(a, sa, day() + "T10:00")["code"]
         b, sb = toolbox(ALICE)                  # even the real owner of the number is stopped after 3 misses
         for guess in ("AAAAA1", "BBBBB2", "CCCCC3"):
-            b["cancel_booking"](code=guess)
-            next_caller_turn(sb)
             assert b["cancel_booking"](code=guess)["error"] == "booking_not_found"
-            next_caller_turn(sb)
         assert b["cancel_booking"](code=code)["error"] == "too_many_attempts"
+        c, _ = toolbox(ALICE)                   # a new call from the same number is still stopped
+        assert c["cancel_booking"](code=code)["error"] == "too_many_attempts"
     assert rows("SELECT status FROM bookings")[0][0] == "booked"
 
 

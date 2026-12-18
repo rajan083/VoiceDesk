@@ -2,7 +2,7 @@
 
 import os, re, json, logging
 import tenant_config as tc
-import urllib.request, urllib.parse, time
+import urllib.request, urllib.parse, time, uuid
 import datetime as dt
 
 log = logging.getLogger("voicedesk.notify")
@@ -15,8 +15,20 @@ def _post(url, data, headers=None):
     with urllib.request.urlopen(req, timeout=4) as r:
         return r.status
 
-def send(channel, to, body):
-    """channel: outbox | telegram . Returns {'ok': bool} and never raises."""
+def _queue_alert(channel, to, body):
+    """A Telegram send failed: put it in the crm_outbox queue, where the worker retries it (see crm/worker.py)."""
+    try:
+        from crm.outbox import add
+        add("-", "alert", f"alert:{uuid.uuid4().hex}", {"channel": channel, "to": to, "body": body})
+        return True
+    except Exception:
+        log.exception("could not queue the alert")
+        return False
+
+
+def send(channel, to, body, retry=True):
+    """channel: outbox | telegram . Returns {'ok': bool} and never raises. A failed Telegram send is queued for
+    a retry unless retry=False (the worker passes False so a failing retry is not queued again)."""
     try:
         if channel == "outbox":
             with open("outbox.jsonl", "a", encoding="utf-8") as f:
@@ -33,7 +45,10 @@ def send(channel, to, body):
     
     except Exception as e:
         log.exception("send failed channel=%s", channel)
-        return {"ok": False, "error": type(e).__name__}
+        out = {"ok": False, "error": type(e).__name__}
+        if retry and channel == "telegram":
+            out["queued"] = _queue_alert(channel, to, body)
+        return out
 
 def _who(caller_phone, contact_phone):
     if caller_phone:

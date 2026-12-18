@@ -151,9 +151,10 @@ if __name__ == "__main__":
     load_dotenv()
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     tenant = sys.argv[1] if len(sys.argv) > 1 else "demo"
-    pdfs = sorted(f for f in os.listdir(SOURCE_DIR) if f.lower().endswith(".pdf"))
+    src = os.path.join(SOURCE_DIR, str(tenant))          # manual_sources/<tenant_id>/*.pdf, like tenant_docs.py
+    pdfs = sorted(f for f in os.listdir(src) if f.lower().endswith(".pdf")) if os.path.isdir(src) else []
     if not pdfs:
-        sys.exit(f"No PDFs found in {SOURCE_DIR}")
+        sys.exit(f"No PDFs found in {src}")
     for f in pdfs:
-        pages, total = transcribe_pdf(tenant, os.path.join(SOURCE_DIR, f), client)
+        pages, total = transcribe_pdf(tenant, os.path.join(src, f), client)
         print(write_raw_pages(tenant, f, pages), f"- {len(pages)}/{total} pages transcribed")

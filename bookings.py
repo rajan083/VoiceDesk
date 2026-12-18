@@ -1,4 +1,5 @@
 import os, sqlite3, secrets
+import time as _time
 from dotenv import load_dotenv
 from datetime import datetime, timedelta, time
 from zoneinfo import ZoneInfo
@@ -21,7 +22,14 @@ CREATE TABLE IF NOT EXISTS notes(
   tenant_id TEXT NOT NULL, call_id TEXT NOT NULL, note TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE INDEX IF NOT EXISTS notes_by_tenant ON notes(tenant_id, created_at);
+CREATE TABLE IF NOT EXISTS code_failures(
+  id INTEGER PRIMARY KEY,
+  tenant_id TEXT NOT NULL, phone TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS code_failures_by_phone ON code_failures(tenant_id, phone, created_at);
 """
+
+MAX_CODE_FAILURES = 3            # wrong confirmation codes allowed per phone number ...
+CODE_FAILURE_WINDOW = 3600       # ... within this many seconds, across all calls
 
 def db():
     c = sqlite3.connect(DB, timeout=5)
@@ -127,6 +135,20 @@ def reschedule(tenant_id, cfg, code, phone, new_slot_local_iso, now=None, dry_ru
         return {"ok": False, "error": "slot_not_available"}
     return {"ok": True, "old_code": code, "old_start_utc": old[0], "code": new_code,
             "when": want.strftime("%a %d %b, %I:%M %p"), "caller_name": old[1], "service": old[2]}
+
+
+def code_failures(tenant_id, phone, now=None):
+    """Wrong-code attempts by this number in the last hour, across calls."""
+    since = (_time.time() if now is None else now) - CODE_FAILURE_WINDOW
+    with db() as c:
+        return c.execute("SELECT COUNT(*) FROM code_failures WHERE tenant_id=? AND phone=? AND created_at>?",
+                         (tenant_id, phone, since)).fetchone()[0]
+
+
+def record_code_failure(tenant_id, phone, now=None):
+    with db() as c:
+        c.execute("INSERT INTO code_failures(tenant_id, phone, created_at) VALUES (?,?,?)",
+                  (tenant_id, phone, _time.time() if now is None else now))
 
 
 # ---------- notes ----------
