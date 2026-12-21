@@ -16,9 +16,10 @@ load_dotenv()                      # VOICEDESK_DB comes from .env, like the othe
 import bookings
 from crm.outbox import connect
 
+CALLS_DIR = "calls"                # the test points this at a temporary folder
 
 def old_files(cutoff):
-    root = pathlib.Path("calls")
+    root = pathlib.Path(CALLS_DIR)
     if not root.is_dir():
         return []
     return [p for p in root.rglob("*") if p.is_file() and p.suffix in (".jsonl", ".txt")

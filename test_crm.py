@@ -7,8 +7,8 @@ os.environ["VOICEDESK_DB"] = "test_crm.db"
 os.environ["ALERTS_BACKGROUND"] = "0"
 os.environ["DEAD_JOB_ALERTS"] = "0"          # a dead job in a test must not send a message
 
-import json, time, session, gc
-from contextlib import contextmanager
+import json, time, session, gc, io, sys, tempfile, pathlib
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, date
 from zoneinfo import ZoneInfo
 
@@ -874,6 +874,93 @@ def test_a_dead_job_without_an_owner_contact_or_a_working_lookup_does_not_crash(
             assert [process_one(Flaky(1, exc=PermanentError)), process_one(StubBackend(STUB))] == ["dead", None]
         assert sent == []
         assert rows()[0][0] == "dead"
+
+def test_purge_deletes_only_old_finished_data_and_only_with_apply():
+    import purge
+    reset()
+    day = 86400
+    old, new = time.time() - 200 * day, time.time() - 5 * day
+
+    # CRM jobs: only the old finished one may go
+    def job(key, status, created):
+        add("demo", "note", key, {"x": 1})
+        c = connect()
+        c.execute("UPDATE crm_outbox SET status=?, created_at=? WHERE idem_key=?", (status, created, key))
+        c.commit()
+        c.close()
+    job("old-done", "done", old)
+    job("old-dead", "dead", old)
+    job("old-pending", "pending", old)
+    job("new-done", "done", new)
+
+    # wrong-code records, notes, bookings
+    bookings.record_code_failure("demo", "+911111111111", now=old)
+    bookings.record_code_failure("demo", "+912222222222", now=new)
+    d = bookings.db()
+    with d:
+        d.execute("INSERT INTO notes(tenant_id, call_id, note, created_at) VALUES ('demo','c1','old note','2020-01-01 00:00:00')")
+        d.execute("INSERT INTO notes(tenant_id, call_id, note) VALUES ('demo','c2','new note')")
+        d.execute("INSERT INTO bookings(tenant_id, start_utc, caller_name, code) VALUES ('demo','2020-01-01T10:00Z','Old','OLD111')")
+        d.execute("INSERT INTO bookings(tenant_id, start_utc, caller_name, code) VALUES ('demo','2099-01-01T10:00Z','Future','NEW111')")
+    d.close()
+
+    # call files in a temporary folder, never the real calls/
+    tmp = tempfile.TemporaryDirectory()
+    root = pathlib.Path(tmp.name)
+    (root / "demo").mkdir()
+    files = {"old.jsonl": old, "old.txt": old, "new.jsonl": new}
+    for name, mtime in files.items():
+        p = root / "demo" / name
+        p.write_text("x")
+        os.utime(p, (mtime, mtime))
+    keep = root / "demo" / "old.wav"            # other file types are never touched
+    keep.write_text("x")
+    os.utime(keep, (old, old))
+    purge.CALLS_DIR = str(root)
+
+    def run(*args):
+        sys.argv = ["purge.py", "--days", "90", *args]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            purge.main()
+        return out.getvalue()
+
+    def counts():
+        c = connect()
+        jobs = sorted(r[0] for r in c.execute("SELECT idem_key FROM crm_outbox"))
+        c.close()
+        d = bookings.db()
+        fails = d.execute("SELECT COUNT(*) FROM code_failures").fetchone()[0]
+        notes = d.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+        books = d.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
+        d.close()
+        return jobs, fails, notes, books, sorted(p.name for p in (root / "demo").iterdir())
+
+    before = counts()
+    out = run("--notes", "--bookings")                    # dry run: nothing may change
+    assert "Nothing was changed" in out, out
+    assert counts() == before, "a dry run must not delete anything"
+
+    run()                                                 # --apply missing the extras: notes and bookings stay
+    assert counts() == before, "still a dry run"
+
+    out = run("--apply")                                  # logs, finished jobs, wrong-code records only
+    jobs, fails, notes, books, names = counts()
+    assert jobs == ["new-done", "old-dead", "old-pending"], jobs
+    assert fails == 1, fails
+    assert (notes, books) == (2, 2), "notes and bookings need their own flags"
+    assert names == ["new.jsonl", "old.wav"], names
+
+    run("--apply", "--notes", "--bookings")
+    jobs, fails, notes, books, names = counts()
+    assert (notes, books) == (1, 1), (notes, books)
+    d = bookings.db()
+    assert d.execute("SELECT note FROM notes").fetchone()[0] == "new note"
+    assert d.execute("SELECT caller_name FROM bookings").fetchone()[0] == "Future"
+    d.close()
+    assert jobs == ["new-done", "old-dead", "old-pending"], "waiting and dead jobs are never deleted"
+    purge.CALLS_DIR = "calls"
+    tmp.cleanup()
 
 
 if __name__ == "__main__":
