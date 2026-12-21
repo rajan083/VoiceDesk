@@ -33,7 +33,7 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Appointments and notes (`bookings.py`) | [built] | Booking tools only when a tenant has a `scheduling` block |
 | Cancel a booking (`bookings.cancel`, `cancel_booking` tool) | [built] | Needs the confirmation code and the caller's number to match, future bookings only, 3 failed tries per call. The slot is freed. The server asks for a confirmation first |
 | Reschedule a booking (`bookings.reschedule`, `reschedule_booking` tool) | [built] | One database transaction cancels the old booking and makes the new one, or neither. Needs the code and the caller's number to match, and a free slot. The new booking gets a new code |
-| Confirmation gate (`_needs_confirm` and `state` in `session.py`) | [built] | `book_appointment`, `reschedule_booking` and `cancel_booking` refuse the first call with `confirm_required` and run only on a later caller turn with the same key: time and name for a booking, code and new time for a move, code for a cancel. The model still decides whether the caller agreed |
+| Confirmation gate (`_needs_confirm` and `state` in `session.py`) | [built] | `book_appointment`, `reschedule_booking` and `cancel_booking` refuse the first call with `confirm_required` and run only on a later caller turn with the same key: time and name for a booking, code and new time for a move, code for a cancel. The model still decides whether the caller agreed. In a live call the server also needs a yes-word (yes, ok, haan, ji, theek hai, हाँ and so on) in the caller's latest words, and a turn counts only when speech-to-text returns words |
 | Claim check (`_bad_codes`, `_unbacked_claim` in `session.py`) | [partial] | In a text call, a reply gets one correction and then a fixed fallback sentence when it holds a confirmation code that no tool returned, or says something was booked, moved or cancelled and no booking tool returned ok in that turn. A reply that only repeats an earlier booking can trigger it by mistake. In live voice it can only log, because the audio has already been spoken |
 | Booking needs a real caller name (`_real_name` in `session.py`) | [built] | Refuses placeholders such as "not provided" with `name_required`, before a slot is taken |
 | Address capture | [built] | Asked unless the tenant sets `scheduling.ask_address` to false |
@@ -48,7 +48,7 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Model fallback | [built] | `FALLBACK_MODELS` for the chat, the call summary and speech to text |
 | Call log and summary (`calllog.py`), report (`report.py`) | [built] | One log per call, summary at exit. `report.py` also works for a tenant without a `scheduling` block |
 | Speech in/out (`stt.py`, `tts.py`) | [partial] | Works on `.wav` files, one request at a time, not streaming |
-| Live voice (`LiveSession` in `session.py`) | [partial] | Gemini Live API: the model hears and speaks directly and answers from a `search_documents` tool. Shares the tools, confirmation gate and call log with the text agent. Checks on spoken replies can only log. See "Live voice" |
+| Live voice (`LiveSession` in `session.py`) | [partial] | Gemini Live API: the model hears and speaks directly and answers from a `search_documents` tool. Shares the tools, confirmation gate and call log with the text agent. Checks on spoken replies can only log. Calls run past 15 minutes (compression, resumption) and end at `MAX_CALL_MINUTES`. See "Live voice" |
 | Customer confirmation message | [partial] | Code exists, but it only writes to `outbox.jsonl`. Nothing reaches the customer. Because owner alerts run on a background thread, `confirmation_sent` is always false during a call, so the agent never claims a message was sent |
 | CRM sync (`crm/`) | [built] | Bookings, cancellations, moves, leads, notes and the call summary go into a `crm_outbox` queue and a worker pushes them to a backend with retries. Only the stub backend exists |
 | Queue tools (`crm_admin.py`) | [built] | `status` (counts, age of the oldest waiting job, dead jobs with their errors; exit code 1 when one exists), `requeue` (dead jobs back to pending) and `reconcile` (a dry run unless you add `--apply`; `--since <date>` limits it) |
@@ -164,6 +164,8 @@ GEMINI_API_KEY=your-key-here
 TELEGRAM_BOT_TOKEN=your-bot-token          # owner alerts, see "Notifications"
 FALLBACK_MODELS=model-b,model-c            # optional: models to try, in order, if the main one is overloaded
 LIVE_MODEL=gemini-3.8-live                 # optional: model for live voice (this is the default)
+MAX_CALL_MINUTES=20                        # optional: a live call ends after this many minutes (default 20)
+SPEECH_RMS=500                             # optional: microphone level that counts as speech; raise it in a noisy room (default 500)
 DRAFT_MODEL=gemini-3.1-flash-lite          # optional: model that drafts evaluation questions (this is the default)
 ALERTS_BACKGROUND=0                        # optional: send owner alerts inside the tool call (the tests set this)
 DEAD_JOB_ALERTS=0                          # optional: do not alert the owner when a CRM job fails for good (the tests set this)
@@ -417,8 +419,8 @@ python agent.py <tenant id | number | business name> [caller number] --live    #
 python agent.py <tenant id | number | business name> [caller number] --type    # you type, the live model answers
 ```
 
-- **Shared with the text agent:** the prompt, the tools, the confirmation gate (it counts caller turns through
-  `new_caller_turn()`), the call log and the summary.
+- **Shared with the text agent:** the prompt, the tools, the confirmation gate (a caller turn is counted when 
+speech-to-text returns words, through `new_caller_turn()`), the call log and the summary.
 - **Documents:** there is no `<context>` block. The model must call `search_documents` for any question about
   the business and answer only from the passages it returns. The search runs with the model's query and with the
   caller's own last words, and merges the results, because the model words its query differently from run to
@@ -430,10 +432,26 @@ python agent.py <tenant id | number | business name> [caller number] --type    #
   cancelled when no booking tool returned ok in that turn (`claim_without_tool`), and a number that appears in
   none of the prompt, the caller's words, the passages or the tool results (`unsourced_number`). Dates with a
   month name and confirmation codes are skipped by the number check.
-- **Tests:** `live_eval.py` checks the search behavior by hand. No automated test covers the live path.
-- **Not done yet:** the microphone path has not been used with a real voice (the speech threshold is a guess), a
-  live session lasts about 15 minutes and there is no session resumption, and the bot's own voice is heard as
-  the caller unless you wear headphones.
+- **Long calls:** `live_config` turns on context window compression, which drops the oldest turns so the 15-minute
+  limit no longer applies, and session resumption. The server sends a handle during the call, `LiveSession.handle()`
+  keeps the newest, and `run_live` in `agent.py` reconnects with it when the server says goodbye or the connection
+  drops (up to 5 times). The model keeps the conversation. Tested by hand: with `TEST_DROP_SECONDS=60` set in the
+  terminal (a testing switch, never put it in `.env`), the connection was cut once and the model still knew the
+  caller's name afterwards.
+- **Call length limit:** `MAX_CALL_MINUTES` (default 20). One minute before it, a notice makes the model wrap up
+  and say goodbye. At the limit the call ends and the summary is written.
+- **Languages:** the prompt tells the model to answer only in English, Hindi, Hinglish, Punjabi or Urdu (Hindi for
+  other North Indian languages), and to ask the caller to repeat when speech is unclear or sounds like background
+  noise. This is an instruction, not a switch, so the model can still slip.
+- **Noise:** `agent.py` sends silence instead of microphone audio when nothing has been louder than `SPEECH_RMS`
+  for a second, and the model's speech detection is set to low sensitivity (`realtime_input_config`). Background
+  speech louder than the threshold still reaches the model.
+- **Tests:** `test_session.py` covers model fallback and the live path with a fake model, and `live_eval.py` checks
+  the search by hand. Compression, resumption and the length limit were checked by hand only.
+- **Not done yet:** the microphone path has only been used in a few short tests, and the speech threshold is
+  still a guess. Someone else clearly saying "yes" near the microphone can still confirm a booking, because the
+  server can't tell voices apart. Headphones are still advised: words that arrive while the bot is speaking don't
+  count as a turn, but the bot's echo is still sent to the model.
 
 ## Agent behavior
 
@@ -457,11 +475,13 @@ python agent.py <tenant id | number | business name> [caller number] --type    #
   asked, and it is correct even if a document says otherwise. Working hours are not the same as bookable times:
   a time must also be free and after `min_notice_minutes`, and only `check_availability` says which are.
 - **Confirmation gate:** `book_appointment`, `reschedule_booking` and `cancel_booking` share one rule. The first
-  call stores a key and the caller's turn number and returns `confirm_required`. The key is the start time and
-  name for a booking, the code and new time for a move, and the code for a cancel. A call goes through only if the
-  key is identical and the caller has spoken since. The model can't skip the read-back, but the server can't tell
-  whether the reply was a yes: that is the model's judgement. In one test it booked after "hmm". The service,
-  address and phone number are not part of the key.
+  call stores a key and the caller's turn number and returns `confirm_required`. The key is the start time, name,
+  service and address for a booking, the code and new time for a move, and the code for a cancel. A call goes
+  through only if the key is identical and the caller has spoken since. In a live call, a turn is counted when
+  speech-to-text returns words (not when the microphone is loud, and not while the bot is speaking), and the
+  caller's latest words must also contain a yes-word. The model can't skip the read-back and decides whether the
+  reply was a yes, and the server now checks the word as well. In one test the model booked after "hmm". The
+  phone number is not part of the key.
 - **Caller name:** `book_appointment` refuses a missing or placeholder name (such as "not provided" or "unknown")
   with `name_required` before it takes a slot, and the prompt tells the model to ask the caller for a name.
 - **Cancelling:** the caller gives the confirmation code, and the server cancels only a future booking whose code
@@ -575,7 +595,7 @@ Model names change often, so check them against your account's current model lis
 11. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
     Notes and summaries upsert the contact with a name of `None`, so the real backend must never overwrite an
     existing name with it, and needs a policy for updating a contact.
-12. The confirmation gate forces a read-back, but the model decides whether the reply was a yes. In one test it booked after "hmm", and it once took a bare "haan" to a question about three times as a choice (the read-back still caught it). The name check is a short blocklist, so it does not catch every placeholder, and nothing checks that the name was said by the caller.
+12. The confirmation gate forces a read-back, and in a live call the server also needs a yes-word in the caller's latest words, but the model still decides whether the reply was a yes, and an unusual way of saying yes can be refused, so the model asks again. In one test it booked after "hmm", and it once took a bare "haan" to a question about three times as a choice (the read-back still caught it). The name check is a short blocklist, so it does not catch every placeholder, and nothing checks that the name was said by the caller.
 13. **The customer is not told when a booking moves or is cancelled.** The only customer message is the booking
     confirmation, so once real SMS or WhatsApp exists, the customer would keep a message with the old time and code.
 14. **The claim check can misfire.** In a text call a reply is corrected when it says something was booked, moved or cancelled and no booking tool returned ok in that turn, or when it holds a code no tool returned. A reply that only repeats an earlier booking ("you're booked for 3 PM") also matches, and then the caller may hear the fallback sentence, which is in English only.
@@ -616,7 +636,8 @@ Model names change often, so check them against your account's current model lis
 - [x] Scripts to draft an evaluation set, measure retrieval and check the live model
 - [x] Working hours stated in the prompt from `scheduling.hours`
 - [ ] Choose `min_score` per tenant from a larger evaluation run (40 or more pages)
-- [ ] Try live voice with a real microphone and voice (headphones), and add session resumption for calls over 15 minutes
+- [ ] Try live voice with a real microphone and voice (headphones) in a normal setting, and tune `SPEECH_RMS`
+- [x] Session resumption, compression and a call-length limit for calls over 15 minutes
 - [ ] Real CRM backend (needs database access, collection names and a sample record of each type)
 - [ ] Run `crm_admin.py status` on a schedule and alert the owner about dead jobs; compare with the real CRM once a
       backend can read from it

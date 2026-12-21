@@ -90,8 +90,12 @@ def hang_up(session):
 IN_RATE, OUT_RATE = 16000, 24000
 BLOCK = IN_RATE // 10                       # 100 ms of microphone audio per chunk
 MIME = f"audio/pcm;rate={IN_RATE}"
-SPEECH_RMS = 500                            # microphone level that counts as speech (16-bit samples); raise it in a noisy room
+SPEECH_RMS = int(os.environ.get("SPEECH_RMS", "500"))     # raise it in a noisy room, set in .env
+MAX_CALL_SECONDS= int(os.environ.get("MAX_CALL_MINUTES", "20"))*60
+END_NOTICE= ("System notice: this call must end in one minute. Politely tell the caller, offer to take a message if they need one, and say goodbye.")
 
+class _Reconnect(Exception): ...
+class _CallLimit(Exception): ...
 
 class Speaker:
     """Plays the model's 24 kHz audio from a queue, and can drop what has not played yet (barge-in)."""
@@ -139,7 +143,6 @@ class Talk:
             self.loud, self.quiet, self.last_loud = self.loud + 1, 0, now
             if self.loud >= 3 and not self.counted and not self.playing():      # 300 ms of speech
                 self.counted, self.awaiting = True, True
-                self.call.new_caller_turn()
         else:
             self.quiet += 1
             if self.counted and self.quiet >= 7:                                 # 700 ms of quiet
@@ -159,6 +162,7 @@ async def run_live(call):
     mic_q = asyncio.Queue()
     speaker = Speaker()
     talk = Talk(call, speaker.playing)
+    call.is_playing= speaker.playing
 
     def on_mic(indata, frames, t, status):
         loop.call_soon_threadsafe(mic_q.put_nowait, bytes(indata))
@@ -171,35 +175,80 @@ async def run_live(call):
             print(f"  [first audio {ms:.0f} ms after you stopped talking]")
         speaker.add(data)
 
-    async with client.aio.live.connect(model=call.live_model, config=call.live_config) as session:
-        mic = sd.RawInputStream(samplerate=IN_RATE, channels=1, dtype="int16", blocksize=BLOCK, callback=on_mic)
-        mic.start()
+    mic = sd.RawInputStream(samplerate=IN_RATE, channels=1, dtype="int16", blocksize=BLOCK, callback=on_mic)
+    mic.start()
+    try:
+        started, warned, dropped, reconnects = time.time(), [], [], 0
+        while True:
+            cfg = dict(call.live_config)
+            if call.resume_handle:                                      # carry the same conversation over
+                cfg["session_resumption"] = {"handle": call.resume_handle}
+            call.go_away = False
+            try:
+                async with client.aio.live.connect(model=call.live_model, config=cfg) as session:
+                    async def send_mic():
+                        while True:
+                            data = await mic_q.get()
+                            talk.feed(data, time.time())
+                            if time.time() - talk.last_loud > 1.0:
+                                data= bytes(len(data))
+                            await session.send_realtime_input(audio=types.Blob(data=data, mime_type=MIME))
 
-        async def send_mic():
-            while True:
-                data = await mic_q.get()
-                talk.feed(data, time.time())
-                await session.send_realtime_input(audio=types.Blob(data=data, mime_type=MIME))
+                    async def receive():
+                        while True:
+                            async for msg in session.receive():
+                                await call.handle(session, msg, on_audio=on_audio, on_interrupt=speaker.flush)
+                                if call.go_away and call.resume_handle:
+                                    raise _Reconnect()
 
-        async def receive():
-            while True:
-                async for msg in session.receive():
-                    await call.handle(session, msg, on_audio=on_audio, on_interrupt=speaker.flush)
-
-        try:
-            await session.send_realtime_input(text=_greeting_text(call))
-        except Exception as e:
-            print(f"(greeting not sent: {e}; speak first)")
-        print("Listening. Speak now. Ctrl+C to hang up.\n")
-        tasks = [asyncio.create_task(send_mic()), asyncio.create_task(receive())]
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            for t in tasks:
-                t.cancel()
-            mic.stop()
-            mic.close()
-
+                    async def watch_clock():
+                        drop = int(os.environ.get("TEST_DROP_SECONDS", "0"))   # testing only: cut the connection once
+                        while True:
+                            await asyncio.sleep(1)
+                            elapsed = time.time() - started
+                            if drop and elapsed >= drop and not dropped:
+                                dropped.append(1)
+                                raise ConnectionError("test drop")
+                            left = MAX_CALL_SECONDS - elapsed
+                            if left <= 60 and not warned:
+                                warned.append(1)
+                                try:
+                                    await session.send_realtime_input(text=END_NOTICE)
+                                except Exception:
+                                    pass
+                            if left <= 0:
+                                raise _CallLimit()
+                            
+                    if reconnects == 0:
+                        try:
+                            await session.send_realtime_input(text=_greeting_text(call))
+                        except Exception as e:
+                            print(f"(greeting not sent: {e}; speak first)")
+                        print("Listening. Speak now. Ctrl+C to hang up.\n")
+                    tasks = [asyncio.create_task(f()) for f in (send_mic, receive, watch_clock)]
+                    try:
+                        await asyncio.gather(*tasks)
+                    finally:
+                        for t in tasks:
+                            t.cancel()
+            except _Reconnect:
+                pass
+            except _CallLimit:
+                print("  [call length limit reached]")
+                break
+            except Exception as e:
+                if not call.resume_handle:
+                    raise                                               # nothing to resume from: end the call
+                print(f"  [connection lost: {type(e).__name__}]")
+            reconnects += 1
+            if reconnects > 5:
+                print("  [too many reconnects, ending the call]")
+                break
+            call.end_turn(interrupted=True)                             # log whatever was said so far
+            print("  [reconnecting]")
+    finally:
+        mic.stop()
+        mic.close()
 
 async def run_typed(call):
     """No microphone or speaker: you type the caller's words. Tools, search, the confirmation gate and the
@@ -233,7 +282,7 @@ async def run_typed(call):
                     continue
                 call.heard = line
                 call.flush_heard()                              # logs it as the caller's words
-                call.new_caller_turn()                          # the confirmation gate counts this as a turn
+                call.new_caller_turn(line)                          # the confirmation gate counts this as a turn
                 sent["t"] = time.time()
                 await session.send_realtime_input(text=line)
         finally:

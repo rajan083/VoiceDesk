@@ -100,6 +100,13 @@ BASE_PROMPT = (
 
 VOICE_RULES = " Reply in one or two short plain sentences, with no lists or markdown."
 
+
+AFFIRM_RE = re.compile(
+    r"\b(yes|yeah|yep|ok|okay|sure|correct|right|confirm|fine|perfect|go ahead|do it|sounds good|that works|"
+    r"haan|han|haanji|ji|theek hai|thik hai|bilkul|kar do|sahi)\b|"
+    r"हाँ|हां|जी|ठीक|बिल्कुल|बिलकुल|कर दो|करो|सही|ਹਾਂ|ਠੀਕ|ਜੀ|ہاں|جی|ٹھیک", re.I)
+
+
 def _contact(caller_phone, phone):
     if caller_phone:
         return caller_phone
@@ -138,9 +145,23 @@ def _bad_codes(reply, allowed, said_text):
     return [c for c in CODE_RE.findall(reply or "") if c not in allowed and c not in said]
 
 
-def _unbacked_claim(reply, ok_tools):
-    """The reply says a booking was made, moved or cancelled, but no booking tool returned ok this turn."""
-    return bool(SPOKEN_CLAIM_RE.search(reply or "")) and not (ok_tools & BOOKING_TOOLS)
+def _claimed_tools(reply):
+    """ For each booked/moved/cancelled claim in the reply, the tool one of which must have succeeded"""
+    need=[]
+    for m in SPOKEN_CLAIM_RE.finditer(reply or ""):
+        w= m.group(0).lower()
+        if w.startswith("cancel"):
+            need.append({"cancel_booking", "reschedule_booking"})
+        elif w.startswith("resched"):
+            need.append({"reschedule_booking"})
+        else:
+            need.append({"book_appointment", "reschedule_booking"})
+    return need
+
+def _unbacked_claim(reply, ok_tools, ok_ever=frozenset()):
+    """ The reply says a booking is made, moved or cancelled, but no matching tool has return ok."""
+    have= set(ok_tools) | set(ok_ever)
+    return any(not(n& have) for n in _claimed_tools(reply))
 
 
 def _local_iso(start_utc, tz):
@@ -220,6 +241,7 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
     def _ok(name):         # a booking tool really succeeded this turn; the claim check reads this
         if state is not None:
             state.setdefault("ok_tools", set()).add(name)
+            state.setdefault("ok_ever", set()).add(name)
     
     
     def _retire(code):     # a code that no longer works; still fine to mention in the same turn
@@ -232,12 +254,16 @@ def make_tools(tenant_id, sch, caller_phone, log, require_phone=True, transfer=N
             del booked[k]
             
     def _needs_confirm(key):
-        """True (and stages key) unless the caller has spoken since the same key was staged."""
+        """True (and stages key) unless the caller has spoken since the same key was staged.
+        In a live call the caller's latest words must also contain a yes (state["require_yes"])."""
         if state is None:
             return False
         staged = state["staged"]
         if staged is None or staged["key"] != key or staged["turn"] >= state["turn"]:
             state["staged"] = {"key": key, "turn": state["turn"]}
+            return True
+        if state.get("require_yes") and not AFFIRM_RE.search(state.get("last_said", "")):
+            staged["turn"] = state["turn"]          # not a yes: the caller has to answer again
             return True
         state["staged"] = None
         return False
@@ -521,7 +547,7 @@ class Session:
             return _bad_codes(reply, self.state["live"] | self.state["codes"], self._said + " " + ctx)
 
         def _claim():
-            return _unbacked_claim(reply, self.state.get("ok_tools", set()))
+            return _unbacked_claim(reply, self.state.get("ok_tools", set()), self.state.get("ok_ever", set()))
 
         if _codes() or _claim():
             self.log.add("guard", "unverified_code" if _codes() else "claim_without_tool",
@@ -572,9 +598,15 @@ LIVE_RULES = (
     "say that you are searching. If it returns nothing relevant, say you don't know and offer to take a message. "
     "Never state a time, price, hour or number unless it came from a tool result in this turn, from the working "
     "hours stated above, or from the caller. Questions about working hours are answered from that text, without "
-    "searching; if no working hours are stated above, search for them. Reply in the caller's language (English, "
-    "Hindi or Hinglish), in one or two short sentences."
+    "searching; if no working hours are stated above, search for them. Reply only in English, Hindi, Hinglish, "
+    "Punjabi or Urdu, matching the caller. If the caller speaks another North Indian language such as "
+    "Haryanvi, Rajasthani or Bhojpuri, answer in Hindi. Never reply in any other language, even if the caller's "
+    "words seem to be in one. If you cannot clearly make out what was said, if it sounds like background noise "
+    "or other people talking, or if it is in a language you may not use, do not guess and do not answer it: "
+    "say once, in English, \"Sorry, I didn't catch that. Could you say it again?\" and wait. "
+    "Reply in one or two short sentences."
 )
+
 SPOKEN_CLAIM_RE = re.compile(r"(?<!already )(?<!fully )\b(booked|scheduled|cancel+ed|rescheduled)\b|"
                              r"book kar di|cancel kar di|reschedule kar di", re.I)
 BOOKING_TOOLS = {"book_appointment", "reschedule_booking", "cancel_booking"}
@@ -616,6 +648,10 @@ class LiveSession(Session):
         self.turn_tools, self.turn_ok, self.turn_results, self.turn_sources = [], set(), [], []
         self.hits_seen, self.last_turn, self._tasks, self.first_audio = [], {}, [], None
         self.all_tools = []                          # every tool the model called during the call
+        self.resume_handle, self.go_away= None, False
+        self.utt= ""
+        self.state["require_yes"] = True
+        self.is_playing= lambda: False              # agent.py replaces this with the speaker's playing()
 
         def search_documents(query: str) -> dict:
             """Search this business's documents. Call it for every question about the business: what it does,
@@ -648,20 +684,29 @@ class LiveSession(Session):
         docs_lang = self.cfg.get("docs_language", "English")      # the language of this tenant's documents
         self.prompt = (self._config.system_instruction + LIVE_RULES +
                        f" Always write the search_documents query in {docs_lang}, translating the caller's "
-                       f"question if needed, but answer in the caller's language.")
+                        f"question if needed, but answer in the caller's language (English, Hindi, Hinglish, Punjabi or Urdu).")
         self.live_config = {
             "response_modalities": ["AUDIO"],
             "input_audio_transcription": {},
             "output_audio_transcription": {},
             "system_instruction": self.prompt,
             "tools": [{"function_declarations": [declare(f) for f in self.tools.values()]}],
+            "session_resumption": {},
+            "context_window_compression": {"sliding_window": {}},
+            "realtime_input_config": {"automatic_activity_detection": {
+                "start_of_speech_sensitivity": "START_SENSITIVITY_LOW",
+                "end_of_speech_sensitivity": "END_SENSITIVITY_LOW",
+                "silence_duration_ms": 800
+            }},
         }
 
-    def new_caller_turn(self):
-        """The caller started speaking (or typed a line). The confirmation gate counts these, so a booking can
-        only go through after the caller really said something since the read-back."""
+    def new_caller_turn(self, said=""):
+        """The caller said something (real words came back, or they typed a line). The confirmation gate counts
+        these, so a booking can only go through after the caller really spoke since the read-back."""
         self.state["turn"] += 1
         self.state["codes"].clear()
+        self.utt = said
+        self.state["last_said"] = said
 
     def flush_heard(self):
         text = self.heard.strip()
@@ -696,7 +741,7 @@ class LiveSession(Session):
         bad = _bad_codes(said, self.state["live"] | self.state["codes"], self.caller_said + " " + self.ctx_seen)
         if bad:
             out.append(("unverified_code", {"codes": bad, "reply": said}))
-        if SPOKEN_CLAIM_RE.search(said) and not (self.turn_ok & BOOKING_TOOLS):
+        if _unbacked_claim(said, self.turn_ok, self.state.get("ok_ever", set())):
             out.append(("claim_without_tool", {"reply": said, "tools": list(self.turn_tools)}))
         have = " ".join([self.prompt, self.caller_said, self.ctx_seen, *self.turn_results])
         nums = unsourced_numbers(said, have)
@@ -708,6 +753,11 @@ class LiveSession(Session):
         """Process one server message. Returns True when the model's turn is complete."""
         if getattr(msg, "go_away", None):
             print("  [the server will close this session soon]")
+            self.go_away= True
+        upd= getattr(msg, "session_resumption_update", None)
+        if upd and upd.resumable and upd.new_handle:
+            self.resume_handle= upd.new_handle
+            
         if msg.tool_call and msg.tool_call.function_calls:
             self.flush_heard()
             self._tasks = [t for t in self._tasks if not t.done()]
@@ -717,7 +767,13 @@ class LiveSession(Session):
         if sc is None:
             return False
         if sc.input_transcription and sc.input_transcription.text:
-            self.heard += sc.input_transcription.text
+            piece = sc.input_transcription.text
+            if not self.heard.strip() and piece.strip() and not self.is_playing():      # first words of a new utterance: count the turn now
+                self.new_caller_turn(piece)
+            else:
+                self.utt += piece
+                self.state["last_said"] = self.utt
+            self.heard += piece
         if sc.output_transcription and sc.output_transcription.text:
             self.flush_heard()
             self.said += sc.output_transcription.text
