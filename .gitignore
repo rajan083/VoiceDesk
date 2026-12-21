@@ -20,5 +20,3 @@ calls/*
 !calls/.gitkeep
 
 review_pages.py
-test_session.py
-
