@@ -419,8 +419,8 @@ python agent.py <tenant id | number | business name> [caller number] --live    #
 python agent.py <tenant id | number | business name> [caller number] --type    # you type, the live model answers
 ```
 
-- **Shared with the text agent:** the prompt, the tools, the confirmation gate (a caller turn is counted when 
-speech-to-text returns words, through `new_caller_turn()`), the call log and the summary.
+- **Shared with the text agent:** the prompt, the tools, the confirmation gate (a caller turn is counted when
+  speech-to-text returns words, through `new_caller_turn()`), the call log and the summary.
 - **Documents:** there is no `<context>` block. The model must call `search_documents` for any question about
   the business and answer only from the passages it returns. The search runs with the model's query and with the
   caller's own last words, and merges the results, because the model words its query differently from run to

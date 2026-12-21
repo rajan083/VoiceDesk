@@ -329,7 +329,7 @@ def test_live_the_model_cannot_confirm_for_the_caller_and_the_next_caller_turn_d
             await call.handle(w, tcall("2", "book_appointment", **book))     # the model says yes by itself
             await asyncio.gather(*call._tasks)
             assert w.sent[-1]["error"] == "confirm_required"
-            call.new_caller_turn()                                            # the caller really answers
+            call.new_caller_turn("yes")                                            # the caller really answers
             await call.handle(w, tcall("3", "book_appointment", **book))
             await asyncio.gather(*call._tasks)
         assert w.sent[-1]["ok"] is True
@@ -337,7 +337,28 @@ def test_live_the_model_cannot_confirm_for_the_caller_and_the_next_caller_turn_d
         await call.handle(w, smsg(turn_complete=True))
         assert call.last_turn["guards"] == []
     asyncio.run(run())
+    
+def test_live_a_turn_without_a_yes_word_does_not_confirm():
+    reset_db()
 
+    async def run():
+        call, w, start = live(), Wire(), day() + "T10:00"
+        book = dict(start=start, caller_name="Asha", service="drain", address="12 MG Road")
+        with quiet_alerts():
+            call.new_caller_turn()
+            await call.handle(w, tcall("1", "book_appointment", **book))
+            await asyncio.gather(*call._tasks)
+            assert w.sent[-1]["error"] == "confirm_required"
+            call.new_caller_turn("tarde")                                     # noise heard as a word, not a yes
+            await call.handle(w, tcall("2", "book_appointment", **book))
+            await asyncio.gather(*call._tasks)
+            assert w.sent[-1]["error"] == "confirm_required"
+            call.new_caller_turn("haan ji, kar do")                           # a real yes
+            await call.handle(w, tcall("3", "book_appointment", **book))
+            await asyncio.gather(*call._tasks)
+        assert w.sent[-1]["ok"] is True
+    asyncio.run(run())
+    
 
 def test_live_a_turn_that_completes_right_after_a_tool_call_is_not_a_finished_turn():
     async def run():

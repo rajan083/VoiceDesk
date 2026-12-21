@@ -769,8 +769,113 @@ def test_only_a_real_cancel_counts_as_a_success():
         assert state["ok_tools"] == {"cancel_booking"}
     finally:
         session.bookings.cancel = saved
-        
-        
+
+
+# ---------- failed alerts and dead jobs ----------
+
+@contextmanager
+def patched_notify(send=None, tenant=None, dead_alerts=False):
+    """Replace notify.send and the tenant lookup, and switch the dead-job alert on or off."""
+    import notify, tenant_config as tc, crm.worker as cw
+    saved = (notify.send, tc.load_tenant, cw.DEAD_JOB_ALERTS)
+    if send:
+        notify.send = send
+    if tenant:
+        tc.load_tenant = tenant
+    cw.DEAD_JOB_ALERTS = dead_alerts
+    try:
+        yield
+    finally:
+        notify.send, tc.load_tenant, cw.DEAD_JOB_ALERTS = saved
+
+
+def test_a_failed_telegram_send_is_queued_for_a_retry():
+    import notify
+    reset()
+    saved_post, saved_disabled = notify._post, notify.log.disabled
+    saved_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+
+    def down(*a, **k):
+        raise OSError("telegram is down")
+    notify._post, notify.log.disabled = down, True
+    os.environ["TELEGRAM_BOT_TOKEN"] = "x"
+    try:
+        res = notify.send("telegram", "123", "Booking: Asha")
+        assert res == {"ok": False, "error": "OSError", "queued": True}
+        assert queue_count() == 1
+        notify.send("telegram", "123", "again", retry=False)         # a failing retry is not queued again
+        assert queue_count() == 1
+    finally:
+        notify._post, notify.log.disabled = saved_post, saved_disabled
+        if saved_token is None:
+            os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+        else:
+            os.environ["TELEGRAM_BOT_TOKEN"] = saved_token
+    c = connect()
+    kind, payload = c.execute("SELECT kind, payload FROM crm_outbox").fetchone()
+    c.close()
+    assert kind == "alert"
+    assert json.loads(payload) == {"channel": "telegram", "to": "123", "body": "Booking: Asha"}
+
+
+def test_a_queued_alert_is_sent_by_the_worker_without_being_queued_again():
+    reset()
+    sent = []
+    assert add("-", "alert", "alert:t1", {"channel": "telegram", "to": "123", "body": "hello"}) == 1
+    with patched_notify(send=lambda ch, to, body, retry=True: sent.append((ch, to, body, retry)) or {"ok": True}):
+        assert [process_one(StubBackend(STUB)), process_one(StubBackend(STUB))] == ["done", None]
+    assert sent == [("telegram", "123", "hello", False)]
+    assert rows()[0][0] == "done"
+
+
+def test_a_queued_alert_that_keeps_failing_goes_dead_and_is_written_to_the_outbox_file():
+    reset()
+    sent = []
+
+    def send(ch, to, body, retry=True):
+        sent.append((ch, to, body, retry))
+        return {"ok": ch == "outbox", "error": "URLError"}
+    assert add("-", "alert", "alert:t2", {"channel": "telegram", "to": "123", "body": "hello"}) == 1
+    t = time.time()
+    with patched_notify(send=send, dead_alerts=True):
+        got = [process_one(StubBackend(STUB), now=t + i * 1000) for i in range(4)]
+    assert got == ["retry", "retry", "dead", None]
+    status, attempts, ext, err = rows()[0]
+    assert (status, attempts, err) == ("dead", 3, "URLError")
+    assert sent[-1] == ("outbox", "123", "[Telegram failed, not delivered] hello", False)
+    assert len(sent) == 4                                    # three Telegram tries, then the file
+
+
+def test_a_dead_crm_job_tells_the_owner_once_and_only_when_it_is_dead():
+    reset()
+    sent = []
+    owner = lambda t: {"notify": {"owner_to": "9", "owner_channel": "outbox"}}
+    assert enqueue_booking(*A) == 1
+    b, t = Flaky(99), time.time()
+    with patched_notify(send=lambda ch, to, body, retry=True: sent.append((ch, to, body)) or {"ok": True},
+                        tenant=owner, dead_alerts=True):
+        assert [process_one(b, now=t), process_one(b, now=t + 1000)] == ["retry", "retry"]
+        assert sent == []                                    # nothing while it can still be retried
+        assert process_one(b, now=t + 2000) == "dead"
+        assert process_one(b, now=t + 3000) is None
+    assert len(sent) == 1
+    ch, to, body = sent[0]
+    assert (ch, to) == ("outbox", "9")
+    assert "CRM sync failed for good" in body and "booking" in body and "503 from CRM" in body
+
+
+def test_a_dead_job_without_an_owner_contact_or_a_working_lookup_does_not_crash():
+    for tenant in (lambda t: {}, lambda t: 1 / 0):
+        reset()
+        sent = []
+        assert enqueue_booking(*A) == 1
+        with patched_notify(send=lambda ch, to, body, retry=True: sent.append(body) or {"ok": True},
+                            tenant=tenant, dead_alerts=True):
+            assert [process_one(Flaky(1, exc=PermanentError)), process_one(StubBackend(STUB))] == ["dead", None]
+        assert sent == []
+        assert rows()[0][0] == "dead"
+
+
 if __name__ == "__main__":
     # Runs every function whose name starts with test_, so a new test cannot be forgotten.
     tests = [f for name, f in sorted(globals().items()) if name.startswith("test_") and callable(f)]
