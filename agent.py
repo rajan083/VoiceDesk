@@ -98,12 +98,9 @@ SILENCE_END = int(os.environ.get("SILENCE_END_SECONDS", "120"))
 GOODBYE_GAP= int(os.environ.get("GOODBYE_GAP_SECONDS" , "4"))           # quiet seconds after the goodbye, then hang up
 WASTE_WARN_AT = int(os.environ.get("WASTE_WARN_AT", "3"))
 WASTE_END_AT = int(os.environ.get("WASTE_END_AT", "5"))
-SILENCE_NOTICE = ("System notice: the caller has been silent for a while. Ask once, briefly, whether they are still "
-                  "there. Say nothing else.")
-WASTE_NOTICE = ("System notice: the caller's last several questions were not about this business. Tell them politely, "
-                "once, that you can only help with this business's services, bookings and messages, and ask what they need.")
-WASTE_END_NOTICE = ("System notice: end the call now. Politely say you cannot help further, say the owner can call "
-                    "back if they leave a message, and say goodbye in one sentence.")
+SILENCE_NOTICE = ("System notice: the caller has been silent for a while. Ask once, briefly, whether they are still there. Say nothing else.")
+WASTE_NOTICE = ("System notice: the caller's last several questions were not about this business. Tell them politely, once, that you can only help with this business's services, bookings and messages, and ask what they need.")
+WASTE_END_NOTICE = ("System notice: end the call now. Politely say you cannot help further, say the owner can call back if they leave a message, and say goodbye in one sentence.")
 
 class _Reconnect(Exception): ...
 class _CallLimit(Exception): ...
