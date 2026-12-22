@@ -441,8 +441,8 @@ python agent.py <tenant id | number | business name> [caller number] --type    #
 - **Call length limit:** `MAX_CALL_MINUTES` (default 20). One minute before it, a notice makes the model wrap up
   and say goodbye. At the limit the call ends and the summary is written.
 - **Silence and time-wasting.** A caller silent for 60 seconds is asked once if they are still there; 60 seconds later the call 
-ends. Five off-topic or repeated questions in a row get one warning, two more end the call. Emergency words are never 
-counted, and each call's log records why it ended. `limits.max_call_minutes` in a tenant's `config.json` overrides `MAX_CALL_MINUTES`.
+  ends. Three off-topic or repeated questions in a row get one warning, two more end the call. Emergency words are never 
+  counted, and each call's log records why it ended. `limits.max_call_minutes` in a tenant's `config.json` overrides `MAX_CALL_MINUTES`.
 - **Languages:** the prompt tells the model to answer only in English, Hindi, Hinglish, Punjabi or Urdu (Hindi for
   other North Indian languages), and to ask the caller to repeat when speech is unclear or sounds like background
   noise. This is an instruction, not a switch, so the model can still slip.

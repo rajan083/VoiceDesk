@@ -677,7 +677,7 @@ class LiveSession(Session):
                         found[h["text"]] = h
             hits = sorted(found.values(), key=lambda h: -h["score"])[: self.cfg["retrieval"]["top_k"] + 2]
             if self.state["turn"] != self.last_search_turn:
-                self.last_state_turn = self.state["turn"]
+                self.last_search_turn = self.state["turn"]
                 said= " ".join(self.state.get("last_said", "").lower().split())
                 repeated= bool(said) and said == self.last_query
                 self.last_query= said
