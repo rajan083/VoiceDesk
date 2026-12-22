@@ -106,6 +106,8 @@ AFFIRM_RE = re.compile(
     r"haan|han|haanji|ji|theek hai|thik hai|bilkul|kar do|sahi)\b|"
     r"हाँ|हां|जी|ठीक|बिल्कुल|बिलकुल|कर दो|करो|सही|ਹਾਂ|ਠੀਕ|ਜੀ|ہاں|جی|ٹھیک", re.I)
 
+HOLD_RE = re.compile(r"\b(hold on|hold the line|wait|one moment|one minute|just a minute|ek minute|ruko|ruk jao|ruk jaiye|ek second|thehro)\b|ठहरो|रुको|एक मिनट", re.I)
+EMERGENCY_RE = re.compile(r"\b(flood\w*|leak\w*|burst|overflow\w*|gas|fire|smoke|emergency|urgent|urgently|sparks?|shock)\b|आपातकाल|जरूरी|बाढ़|लीक", re.I)
 
 def _contact(caller_phone, phone):
     if caller_phone:
@@ -592,10 +594,12 @@ class Session:
 
 LIVE_RULES = (
     " This is a live voice call and there is no <context> block: wherever the rules above mention the context, "
-    "use what search_documents returns instead. For ANY question about the business (what it does, services, "
-    "prices, locations, how its product works), first call search_documents with the caller's question, then "
-    "answer using only the passages it returns. Never answer such a question from memory or a guess, and never "
-    "say that you are searching. If it returns nothing relevant, say you don't know and offer to take a message. "
+    "use what search_documents returns instead. For ANY factual question, including one that seems unrelated to "
+    "the business, and any question about the business (what it does, services, prices, locations, "
+    "how its product works), first call search_documents with the caller's question, then "
+    "answer using only the passages it returns. Never answer such a question from memory or a guess, not even riddles, "
+    "trivia or simple logic: call search_documents first and, if nothing relevant comes back, say you don't know. "
+    "Never say that you are searching. If it returns nothing relevant, say you don't know and offer to take a message. "
     "Never state a time, price, hour or number unless it came from a tool result in this turn, from the working "
     "hours stated above, or from the caller. Questions about working hours are answered from that text, without "
     "searching; if no working hours are stated above, search for them. Reply only in English, Hindi, Hinglish, "
@@ -652,6 +656,11 @@ class LiveSession(Session):
         self.utt= ""
         self.state["require_yes"] = True
         self.is_playing= lambda: False              # agent.py replaces this with the speaker's playing()
+        self.misses= 0                              # caller turns in a row that were off-topic or repeated
+        self.last_query= ""
+        self.last_search_turn= -1
+        self.last_caller_at= time.time()            # when real words from the caller last arrived
+
 
         def search_documents(query: str) -> dict:
             """Search this business's documents. Call it for every question about the business: what it does,
@@ -667,6 +676,15 @@ class LiveSession(Session):
                     if h["text"] not in found or h["score"] > found[h["text"]]["score"]:
                         found[h["text"]] = h
             hits = sorted(found.values(), key=lambda h: -h["score"])[: self.cfg["retrieval"]["top_k"] + 2]
+            if self.state["turn"] != self.last_search_turn:
+                self.last_state_turn = self.state["turn"]
+                said= " ".join(self.state.get("last_said", "").lower().split())
+                repeated= bool(said) and said == self.last_query
+                self.last_query= said
+                if EMERGENCY_RE.search(said) or (hits and not repeated):
+                    self.misses=0
+                else:
+                    self.misses += 1
             self.hits_seen.extend(hits)
             self.turn_sources.extend(h["source"] for h in hits)
             self.ctx_seen += " " + " ".join(h["text"] for h in hits)
@@ -768,6 +786,8 @@ class LiveSession(Session):
             return False
         if sc.input_transcription and sc.input_transcription.text:
             piece = sc.input_transcription.text
+            if piece.strip():
+                self.last_caller_at= time.time()
             if not self.heard.strip() and piece.strip() and not self.is_playing():      # first words of a new utterance: count the turn now
                 self.new_caller_turn(piece)
             else:
@@ -813,6 +833,8 @@ class LiveSession(Session):
         self.all_tools.append(name)
         if isinstance(out, dict) and out.get("ok") is True:
             self.turn_ok.add(name)
+            if name != "search_documents":
+                self.misses=0
         self.turn_results.append(json.dumps(out, ensure_ascii=False, default=str))
         try:
             await session.send_tool_response(

@@ -10,7 +10,7 @@ import rag_pipeline as rag
 import tenant_config as tc
 from tts import tts_llm
 from stt import stt_llm
-from session import Session, LiveSession, greeting_for
+from session import Session, LiveSession, greeting_for, HOLD_RE
 import crm
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -93,9 +93,32 @@ MIME = f"audio/pcm;rate={IN_RATE}"
 SPEECH_RMS = int(os.environ.get("SPEECH_RMS", "500"))     # raise it in a noisy room, set in .env
 MAX_CALL_SECONDS= int(os.environ.get("MAX_CALL_MINUTES", "20"))*60
 END_NOTICE= ("System notice: this call must end in one minute. Politely tell the caller, offer to take a message if they need one, and say goodbye.")
+SILENCE_WARN = int(os.environ.get("SILENCE_WARN_SECONDS", "60"))
+SILENCE_END = int(os.environ.get("SILENCE_END_SECONDS", "120"))
+WASTE_WARN_AT, WASTE_END_AT = 3, 5
+SILENCE_NOTICE = ("System notice: the caller has been silent for a while. Ask once, briefly, whether they are still "
+                  "there. Say nothing else.")
+WASTE_NOTICE = ("System notice: the caller's last several questions were not about this business. Tell them politely, "
+                "once, that you can only help with this business's services, bookings and messages, and ask what they need.")
+WASTE_END_NOTICE = ("System notice: end the call now. Politely say you cannot help further, say the owner can call "
+                    "back if they leave a message, and say goodbye in one sentence.")
 
 class _Reconnect(Exception): ...
 class _CallLimit(Exception): ...
+class _CallEnd(Exception): ...
+
+async def _notice(session, text):
+    try:
+        await session.send_realtime_input(text=text)
+    except Exception:
+        pass
+
+async def _let_it_finish(speaker, wait=12):
+    await asyncio.sleep(2)
+    t= time.time()
+    while speaker.playing() and time.time() -t < wait:
+        await asyncio.sleep(0.3)
+
 
 class Speaker:
     """Plays the model's 24 kHz audio from a queue, and can drop what has not played yet (barge-in)."""
@@ -179,6 +202,9 @@ async def run_live(call):
     mic.start()
     try:
         started, warned, dropped, reconnects = time.time(), [], [], 0
+        silence_warned, waste_warned = [None], [False]
+        max_s = int(call.cfg.get("limits", {}).get("max_call_minutes", MAX_CALL_SECONDS//60))*60
+        
         while True:
             cfg = dict(call.live_config)
             if call.resume_handle:                                      # carry the same conversation over
@@ -209,7 +235,29 @@ async def run_live(call):
                             if drop and elapsed >= drop and not dropped:
                                 dropped.append(1)
                                 raise ConnectionError("test drop")
-                            left = MAX_CALL_SECONDS - elapsed
+                            now= time.time()
+                            hold= bool(HOLD_RE.search(call.state.get("last_said", "")))
+                            if silence_warned[0] is None:
+                                last= max(call.last_caller_at, started, speaker.play_end)
+                                if now-last >= SILENCE_WARN+(180 if hold else 0):
+                                    silence_warned[0]=now
+                                    await _notice(session, SILENCE_NOTICE)
+                            elif call.last_caller_at > silence_warned[0]:
+                                silence_warned[0]= None
+                            elif now-silence_warned[0] >= SILENCE_END- SILENCE_WARN:
+                                raise _CallEnd("silence")
+                            
+                            if call.misses >= WASTE_END_AT and waste_warned[0]:
+                                await _notice(session, WASTE_END_NOTICE)
+                                await _let_it_finish(speaker)
+                                raise _CallEnd("time_wasting")
+                            elif call.misses >= WASTE_WARN_AT and not waste_warned[0]:
+                                waste_warned[0] = True
+                                await _notice(session, WASTE_NOTICE)
+                            elif call.misses == 0:
+                                waste_warned[0]= False
+                            
+                            left = max_s - elapsed
                             if left <= 60 and not warned:
                                 warned.append(1)
                                 try:
@@ -234,7 +282,12 @@ async def run_live(call):
             except _Reconnect:
                 pass
             except _CallLimit:
+                call.log.add("end", "time_limit")
                 print("  [call length limit reached]")
+                break
+            except _CallEnd as e:
+                call.log.add("end", str(e))
+                print(f"    [call ended: {e}]")
                 break
             except Exception as e:
                 if not call.resume_handle:
@@ -273,16 +326,48 @@ async def run_typed(call):
         rx.add_done_callback(lambda t: t.cancelled() or print(f"  [connection ended: {t.exception()!r}]"))
         await session.send_realtime_input(text=_greeting_text(call))
         print("Type what the caller says. exit to hang up.\n")
+        waste_warned = False
+        silence_warned = None                                   # when the "still there?" notice was sent
+        last_input = time.time()
+        pending = None                                          # the input() call waiting for a line
         try:
             while not rx.done():
-                line = (await loop.run_in_executor(None, input, "You: ")).strip()
+                if pending is None:
+                    pending = loop.run_in_executor(None, input, "You: ")
+                done, _ = await asyncio.wait({pending}, timeout=1)
+                if not done:                                    # nothing typed this second: check the silence timer
+                    now = time.time()
+                    hold = bool(HOLD_RE.search(call.state.get("last_said", "")))
+                    if silence_warned is None:
+                        if now - last_input >= SILENCE_WARN + (180 if hold else 0):
+                            silence_warned = now
+                            await session.send_realtime_input(text=SILENCE_NOTICE)
+                    elif now - silence_warned >= SILENCE_END - SILENCE_WARN:
+                        call.log.add("end", "silence")
+                        print("  [call ended: silence. Press Enter to finish]")
+                        break
+                    continue
+                line = pending.result().strip()
+                pending = None
                 if line.lower() in ("exit", "quit"):
                     break
                 if not line:
                     continue
+                last_input, silence_warned = time.time(), None
+                if call.misses >= WASTE_END_AT and waste_warned:
+                    await session.send_realtime_input(text=WASTE_END_NOTICE)
+                    await asyncio.sleep(6)                      # let the goodbye text arrive
+                    call.log.add("end", "time_wasting")
+                    print("  [call ended: time_wasting]")
+                    break
+                elif call.misses >= WASTE_WARN_AT and not waste_warned:
+                    waste_warned = True
+                    await session.send_realtime_input(text=WASTE_NOTICE)
+                elif call.misses == 0:
+                    waste_warned = False
                 call.heard = line
                 call.flush_heard()                              # logs it as the caller's words
-                call.new_caller_turn(line)                          # the confirmation gate counts this as a turn
+                call.new_caller_turn(line)                      # the confirmation gate counts this as a turn
                 sent["t"] = time.time()
                 await session.send_realtime_input(text=line)
         finally:
