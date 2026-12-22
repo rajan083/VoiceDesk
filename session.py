@@ -106,7 +106,7 @@ AFFIRM_RE = re.compile(
     r"haan|han|haanji|ji|theek hai|thik hai|bilkul|kar do|sahi)\b|"
     r"हाँ|हां|जी|ठीक|बिल्कुल|बिलकुल|कर दो|करो|सही|ਹਾਂ|ਠੀਕ|ਜੀ|ہاں|جی|ٹھیک", re.I)
 
-HOLD_RE = re.compile(r"\b(hold on|hold the line|wait|one moment|one minute|just a minute|ek minute|ruko|ruk jao|ruk jaiye|ek second|thehro)\b|ठहरो|रुको|एक मिनट", re.I)
+HOLD_RE = re.compile(r"\b(hold|wait|(a|one|1) (minute|moment|second|sec)|ek (minute|second|min)|ruko|ruk jao|ruk jaiye|ruk|thehro)\b|ठहरो|रुको|एक मिनट|एक सेकंड", re.I)
 EMERGENCY_RE = re.compile(r"\b(flood\w*|leak\w*|burst|overflow\w*|gas|fire|smoke|emergency|urgent|urgently|sparks?|shock)\b|आपातकाल|जरूरी|बाढ़|लीक", re.I)
 
 def _contact(caller_phone, phone):
@@ -608,6 +608,9 @@ LIVE_RULES = (
     "words seem to be in one. If you cannot clearly make out what was said, if it sounds like background noise "
     "or other people talking, or if it is in a language you may not use, do not guess and do not answer it: "
     "say once, in English, \"Sorry, I didn't catch that. Could you say it again?\" and wait. "
+    "When the caller clearly says they are finished (goodbye, that's all, thanks bye, bas itna hi, dhanyavaad) or "
+    "asks you to hang up, say a one-sentence goodbye and call end_call. Never call end_call while the caller "
+    "still wants something. "
     "Reply in one or two short sentences."
 )
 
@@ -660,7 +663,8 @@ class LiveSession(Session):
         self.last_query= ""
         self.last_search_turn= -1
         self.last_caller_at= time.time()            # when real words from the caller last arrived
-
+        self.last_idle_turn= -1
+        self.end_requested_at, self.end_ready= 0.0, False
 
         def search_documents(query: str) -> dict:
             """Search this business's documents. Call it for every question about the business: what it does,
@@ -695,8 +699,17 @@ class LiveSession(Session):
                         "note": "nothing relevant found: say you don't know and offer to take a message"}
             return {"ok": True, "passages": [h["text"] for h in hits]}
 
+        def end_call(reason: str="")-> dict:
+            """End the phone call. Use it only when the caller clearly says they are finished or asks you to hang
+            up, and after you say a one-sentence goodbye. reason is optional."""
+            self.end_requested_at= time.time()
+            self.log.add("tool", "end_call", args={"reason": reason}, result={"ok": True})
+            return {"ok": True, "note": "say a one-sentence goodbye now if you have not already"}
+
+        
         self.tools = {fn.__name__: fn for fn in self._config.tools}
         self.tools["search_documents"] = search_documents
+        self.tools["end_call"] = end_call
         if only:
             self.tools = {k: v for k, v in self.tools.items() if k in only}
         docs_lang = self.cfg.get("docs_language", "English")      # the language of this tenant's documents
@@ -747,6 +760,12 @@ class LiveSession(Session):
                 self.log.add("guard", kind, **data)
                 print(f"  [guard] {kind}: {data}")
             print(f"Agent: {said}")
+        if said and not interrupted and self.state["turn"] > 0 and self.state["turn"] != self.last_idle_turn:
+            if not self.turn_tools and not EMERGENCY_RE.search(self.state.get("last_said", "")):
+                self.last_idle_turn = self.state["turn"]
+                self.misses += 1                        # a reply with no tool call at all: not a booking, lead or search
+        if said and not interrupted and self.end_requested_at and not self.end_ready:
+            self.end_ready = True                       # the goodbye has been said
         self.last_turn = {"said": said, "tools": list(self.turn_tools), "sources": list(self.turn_sources),
                           "guards": [k for k, _ in guards], "interrupted": interrupted}
         self.said, self.first_audio = "", None

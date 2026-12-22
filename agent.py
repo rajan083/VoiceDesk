@@ -95,7 +95,9 @@ MAX_CALL_SECONDS= int(os.environ.get("MAX_CALL_MINUTES", "20"))*60
 END_NOTICE= ("System notice: this call must end in one minute. Politely tell the caller, offer to take a message if they need one, and say goodbye.")
 SILENCE_WARN = int(os.environ.get("SILENCE_WARN_SECONDS", "60"))
 SILENCE_END = int(os.environ.get("SILENCE_END_SECONDS", "120"))
-WASTE_WARN_AT, WASTE_END_AT = 3, 5
+GOODBYE_GAP= int(os.environ.get("GOODBYE_GAP_SECONDS" , "4"))           # quiet seconds after the goodbye, then hang up
+WASTE_WARN_AT = int(os.environ.get("WASTE_WARN_AT", "3"))
+WASTE_END_AT = int(os.environ.get("WASTE_END_AT", "5"))
 SILENCE_NOTICE = ("System notice: the caller has been silent for a while. Ask once, briefly, whether they are still "
                   "there. Say nothing else.")
 WASTE_NOTICE = ("System notice: the caller's last several questions were not about this business. Tell them politely, "
@@ -236,6 +238,10 @@ async def run_live(call):
                                 dropped.append(1)
                                 raise ConnectionError("test drop")
                             now= time.time()
+                            if call.end_requested_at and (call.end_ready or now - call.end_requested_at > 10):
+                                await _let_it_finish(speaker)
+                                await asyncio.sleep(GOODBYE_GAP)
+                                raise _CallEnd("caller_done")
                             hold= bool(HOLD_RE.search(call.state.get("last_said", "")))
                             if silence_warned[0] is None:
                                 last= max(call.last_caller_at, started, speaker.play_end)
@@ -332,6 +338,11 @@ async def run_typed(call):
         pending = None                                          # the input() call waiting for a line
         try:
             while not rx.done():
+                if call.end_requested_at and (call.end_ready or time.time() - call.end_requested_at > 10):
+                    await asyncio.sleep(GOODBYE_GAP)
+                    call.log.add("end", "caller_done")
+                    print(" [call ended: caller_done. Press Enter to finish]")
+                    break
                 if pending is None:
                     pending = loop.run_in_executor(None, input, "You: ")
                 done, _ = await asyncio.wait({pending}, timeout=1)

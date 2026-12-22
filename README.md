@@ -443,6 +443,7 @@ python agent.py <tenant id | number | business name> [caller number] --type    #
 - **Silence and time-wasting.** A caller silent for 60 seconds is asked once if they are still there; 60 seconds later the call 
   ends. Three off-topic or repeated questions in a row get one warning, two more end the call. Emergency words are never 
   counted, and each call's log records why it ended. `limits.max_call_minutes` in a tenant's `config.json` overrides `MAX_CALL_MINUTES`.
+- **Ending the call.** The model has an `end_call` tool, used when the caller says goodbye or asks it to hang up. After the goodbye finishes, the call ends `GOODBYE_GAP_SECONDS` (default 4) later. A reply with no tool call at all also counts toward the time-wasting limit.
 - **Languages:** the prompt tells the model to answer only in English, Hindi, Hinglish, Punjabi or Urdu (Hindi for
   other North Indian languages), and to ask the caller to repeat when speech is unclear or sounds like background
   noise. This is an instruction, not a switch, so the model can still slip.
