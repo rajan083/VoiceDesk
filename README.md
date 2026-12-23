@@ -46,7 +46,7 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Owner onboarding by one-time Telegram link | [built] | Part of `tenant_config.py`, runs when a tenant is created |
 | AI and transcript notice (`greeting_for` in `session.py`) | [built] | A notice that the caller is speaking to an AI and that a written transcript is saved, added after the greeting. The prompt also makes the model say it is an AI when asked. A tenant can reword the notice (`disclosure`) but not switch it off |
 | Model fallback | [built] | `FALLBACK_MODELS` for the chat, the call summary and speech to text |
-| Call log and summary (`calllog.py`), report (`report.py`) | [built] | One log per call, summary at exit. `report.py` also works for a tenant without a `scheduling` block |
+| Call log and summary (`calllog.py`), report (`report.py`), statistics (`call_stats.py`) | [built] | One log per call, summary at exit. `report.py` also works for a tenant without a `scheduling` block. `call_stats.py` counts calls, minutes, bookings, how calls ended, outcomes and the questions the documents could not answer, with an optional cost estimate |
 | Speech in/out (`stt.py`, `tts.py`) | [partial] | Works on `.wav` files, one request at a time, not streaming |
 | Live voice (`LiveSession` in `session.py`) | [partial] | Gemini Live API: the model hears and speaks directly and answers from a `search_documents` tool. Shares the tools, confirmation gate and call log with the text agent. Checks on spoken replies can only log. Calls run past 15 minutes (compression, resumption) and end at `MAX_CALL_MINUTES`. See "Live voice" |
 | Customer confirmation message | [partial] | Code exists, but it only writes to `outbox.jsonl`. Nothing reaches the customer. Because owner alerts run on a background thread, `confirmation_sent` is always false during a call, so the agent never claims a message was sent |
@@ -126,6 +126,7 @@ VoiceDesk/
   notify.py             alerts for bookings, moves, cancellations, notes, leads and call-me requests (outbox, Telegram)
   calllog.py            per-call JSONL log and the call summary
   report.py             bookings, notes and call summaries for one tenant
+  call_stats.py         call counts, minutes, how calls ended, outcomes and unanswered questions from the call logs
   rag_pipeline.py       chunking, embedding, ChromaDB ingest and search (one collection per tenant)
   manual_qa.py          PDF to page files with Gemini vision (resumable, cached)
   tenant_config.py      create tenants, load config, connect an owner's Telegram, number / name lookup
@@ -169,6 +170,12 @@ SPEECH_RMS=500                             # optional: microphone level that cou
 DRAFT_MODEL=gemini-3.1-flash-lite          # optional: model that drafts evaluation questions (this is the default)
 ALERTS_BACKGROUND=0                        # optional: send owner alerts inside the tool call (the tests set this)
 DEAD_JOB_ALERTS=0                          # optional: do not alert the owner when a CRM job fails for good (the tests set this)
+SILENCE_WARN_SECONDS=60                    # optional: seconds of caller silence before the model asks "are you still there?" (default 60)
+SILENCE_END_SECONDS=120                    # optional: seconds of silence after which the call ends, counted from the start of the silence (default 120)
+WASTE_WARN_AT=3                            # optional: off-topic or tool-less replies in a row before one warning (default 3)
+WASTE_END_AT=5                             # optional: off-topic or tool-less replies in a row that end the call (default 5)
+GOODBYE_GAP_SECONDS=4                      # optional: quiet seconds after the goodbye before the call hangs up (default 4)
+AUDIO_COST_PER_MIN=0                       # optional: your price per minute of live audio, for the cost estimate in call_stats.py (0: no cost shown)
 ```
 
 `.env`, the log files, `outbox.jsonl` and the data folders must stay out of git. Never commit an API key or bot
@@ -241,6 +248,7 @@ Timings for each step go to `voicedesk.log`. For the live voice session, see "Li
 ```powershell
 python report.py <tenant>                  # upcoming bookings, notes and leads, recent call summaries
 python report.py <tenant> --call <id>      # one call's transcript, with its tool calls
+python call_stats.py <tenant> [--days N]    # calls, minutes, how calls ended, outcomes, questions the documents could not answer
 ```
 
 A tenant without a `scheduling` block shows no bookings. To summarize an old call by hand, run

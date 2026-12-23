@@ -315,7 +315,7 @@ async def run_typed(call):
     def on_audio(data):                                         # the audio is not played in this mode
         if sent["t"]:
             ms = (time.time() - sent["t"]) * 1000
-            sent["t"] = None
+            sent["t"]=None
             call.log.add("metric", "first_audio_ms", ms=round(ms))
             print(f"  [first audio {ms:.0f} ms after you pressed Enter]")
 
@@ -349,6 +349,7 @@ async def run_typed(call):
                     if silence_warned is None:
                         if now - last_input >= SILENCE_WARN + (180 if hold else 0):
                             silence_warned = now
+                            sent["t"] = None
                             await session.send_realtime_input(text=SILENCE_NOTICE)
                     elif now - silence_warned >= SILENCE_END - SILENCE_WARN:
                         call.log.add("end", "silence")
@@ -363,6 +364,7 @@ async def run_typed(call):
                     continue
                 last_input, silence_warned = time.time(), None
                 if call.misses >= WASTE_END_AT and waste_warned:
+                    sent["t"]=None
                     await session.send_realtime_input(text=WASTE_END_NOTICE)
                     await asyncio.sleep(6)                      # let the goodbye text arrive
                     call.log.add("end", "time_wasting")
@@ -370,6 +372,7 @@ async def run_typed(call):
                     break
                 elif call.misses >= WASTE_WARN_AT and not waste_warned:
                     waste_warned = True
+                    sent["t"]=None
                     await session.send_realtime_input(text=WASTE_NOTICE)
                 elif call.misses == 0:
                     waste_warned = False

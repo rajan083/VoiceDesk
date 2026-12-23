@@ -20,3 +20,5 @@ calls/*
 !calls/.gitkeep
 
 review_pages.py
+stats.md
+report.md
