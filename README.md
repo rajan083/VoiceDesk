@@ -172,8 +172,8 @@ ALERTS_BACKGROUND=0                        # optional: send owner alerts inside 
 DEAD_JOB_ALERTS=0                          # optional: do not alert the owner when a CRM job fails for good (the tests set this)
 SILENCE_WARN_SECONDS=60                    # optional: seconds of caller silence before the model asks "are you still there?" (default 60)
 SILENCE_END_SECONDS=120                    # optional: seconds of silence after which the call ends, counted from the start of the silence (default 120)
-WASTE_WARN_AT=3                            # optional: off-topic or tool-less replies in a row before one warning (default 3)
-WASTE_END_AT=5                             # optional: off-topic or tool-less replies in a row that end the call (default 5)
+WASTE_WARN_AT=5                            # optional: off-topic or tool-less replies in a row before one warning (default 5)
+WASTE_END_AT=7                             # optional: off-topic or tool-less replies in a row that end the call (default 7)
 GOODBYE_GAP_SECONDS=4                      # optional: quiet seconds after the goodbye before the call hangs up (default 4)
 AUDIO_COST_PER_MIN=0                       # optional: your price per minute of live audio, for the cost estimate in call_stats.py (0: no cost shown)
 ```
@@ -449,7 +449,9 @@ python agent.py <tenant id | number | business name> [caller number] --type    #
 - **Call length limit:** `MAX_CALL_MINUTES` (default 20). One minute before it, a notice makes the model wrap up
   and say goodbye. At the limit the call ends and the summary is written.
 - **Silence and time-wasting.** A caller silent for 60 seconds is asked once if they are still there; 60 seconds later the call 
-  ends. Three off-topic or repeated questions in a row get one warning, two more end the call. Emergency words are never 
+  ends. Five replies in a row that are off-topic, repeated or made without any tool call get one warning, two more end the call
+  (`WASTE_WARN_AT` and `WASTE_END_AT`; keep them at 5 and 7, because a caller who forgot a confirmation code hit the warning at 3). 
+  Emergency words are never 
   counted, and each call's log records why it ended. `limits.max_call_minutes` in a tenant's `config.json` overrides `MAX_CALL_MINUTES`.
 - **Ending the call.** The model has an `end_call` tool, used when the caller says goodbye or asks it to hang up. After the goodbye finishes, the call ends `GOODBYE_GAP_SECONDS` (default 4) later. A reply with no tool call at all also counts toward the time-wasting limit.
 - **Languages:** the prompt tells the model to answer only in English, Hindi, Hinglish, Punjabi or Urdu (Hindi for
@@ -534,6 +536,12 @@ python agent.py <tenant id | number | business name> [caller number] --type    #
 - **Model fallback:** on an overload, a rate limit, a server error or an unknown model (HTTP 404, 429, 500, 502,
   503, 504), the session switches to the next model in `FALLBACK_MODELS` for the rest of the call and replays the
   conversation so far. If every model fails, `agent.py` prints a short apology and the call continues.
+- **Returning callers** (off by default, `"returning_callers": true` in a tenant's `config.json`). If the number 
+  from caller ID has booked before, the model may greet the caller by the name on record, and a `my_bookings` tool 
+  answers "when is my appointment?" with days, times and services, never codes. Cancelling or moving still needs 
+  the code. Caller ID can be spoofed, so this needs the owner's approval and belongs in the privacy notes.
+  The prompt also gets the service of the caller's last booking (past or cancelled, never a list of history), 
+  and the call summary shows the name as "from records, not confirmed".
 
 ## Notifications
 
@@ -607,7 +615,7 @@ Model names change often, so check them against your account's current model lis
 11. The stub backend identifies a contact by phone number, and the last call's name wins (`Rajan` became `rajan`).
     Notes and summaries upsert the contact with a name of `None`, so the real backend must never overwrite an
     existing name with it, and needs a policy for updating a contact.
-12. The confirmation gate forces a read-back, and in a live call the server also needs a yes-word in the caller's latest words, but the model still decides whether the reply was a yes, and an unusual way of saying yes can be refused, so the model asks again. In one test it booked after "hmm", and it once took a bare "haan" to a question about three times as a choice (the read-back still caught it). The name check is a short blocklist, so it does not catch every placeholder, and nothing checks that the name was said by the caller.
+12. The confirmation gate forces a read-back, and in a live call the server also needs a yes-word in the caller's latest words, but the model still decides whether the reply was a yes, and an unusual way of saying yes can be refused, so the model asks again. In one test it booked after "hmm", and it once took a bare "haan" to a question about three times as a choice (the read-back still caught it). The name check is a short blocklist, so it does not catch every placeholder, and nothing checks that the name was said by the caller. The yes list covers common Hindi, Hinglish and Punjabi spellings (hanji, krdo, theek and similar), but it will always miss some, so a real caller can be asked to confirm twice.
 13. **The customer is not told when a booking moves or is cancelled.** The only customer message is the booking
     confirmation, so once real SMS or WhatsApp exists, the customer would keep a message with the old time and code.
 14. **The claim check can misfire.** In a text call a reply is corrected when it says something was booked, moved or cancelled and no booking tool returned ok in that turn, or when it holds a code no tool returned. A reply that only repeats an earlier booking ("you're booked for 3 PM") also matches, and then the caller may hear the fallback sentence, which is in English only.
@@ -618,6 +626,7 @@ Model names change often, so check them against your account's current model lis
     tools and the confirmation gate.
 17. The default `eval_draft.py` run uses 12 pages, which is too few to choose a `min_score`, and its questions are written from the page they test, so they are easier than real callers.
 18. The limit of three wrong confirmation codes is kept per phone number for an hour, across calls (`code_failures` in `voicedesk.db`). A code also needs the caller's number to match, but a number the caller typed is not verified.
+19. The time-wasting counter treats any reply without a tool call as a miss, so a long flow that needs many details (for example a caller who has to look up their confirmation code) can trigger the warning. The defaults are 5 and 7 (`WASTE_WARN_AT`, `WASTE_END_AT`); raise them if real callers get warned. Nothing yet tells "asking for the next detail" apart from "off-topic".
 
 ## Roadmap
 
@@ -664,6 +673,8 @@ Model names change often, so check them against your account's current model lis
 - [ ] Streaming speech measured against a latency budget of about 1.5 s per turn, and call limits
 - [ ] Telephony: browser or local microphone first, then one real number. `session.close()` and `crm.flush()` must
       run when the line drops, not only when someone types quit
+- [x] `call_stats.py` and the call-ending rules: silence, time-wasting and `end_call`, with the end reason in each call log
+- [x] Returning-caller lookup (off by default)
 
 ## Telephony and privacy notes
 
@@ -679,3 +690,4 @@ Model names change often, so check them against your account's current model lis
   greeting with that notice, and the model says it is an AI when asked. Call logs hold what callers say, so keep
   `calls/` out of git and decide how long to keep it. Sending caller audio to a model provider raises consent and
   data-protection questions (for example India's DPDP Act); check them before real use.
+- Returning-caller lookup (`returning_callers` in a tenant's `config.json`) reads stored names, services and upcoming booking times by caller ID. Caller ID can be spoofed, so enable it only with the owner's agreement, and cover it in the data-protection check.

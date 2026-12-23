@@ -181,3 +181,19 @@ def upcoming_bookings(tenant_id, now=None):
         return c.execute("SELECT start_utc, caller_name, caller_phone, service, notes, code FROM bookings"
                          " WHERE tenant_id=? AND status='booked' AND start_utc>=? ORDER BY start_utc",
                          (tenant_id, now_utc)).fetchall()
+
+def known_caller(tenant_id, phone, now=None):
+    """What the records say about a number from caller ID: the last name and service used, and up to 3
+    upcoming bookings. Never returns confirmation codes."""
+    if not phone:
+        return None
+    now_utc = _utc(now or datetime.now(ZoneInfo("UTC")))
+    with db() as c:
+        last = c.execute("SELECT caller_name, service FROM bookings WHERE tenant_id=? AND caller_phone=? "
+                         "ORDER BY id DESC LIMIT 1", (tenant_id, phone)).fetchone()
+        if last is None:
+            return None
+        upcoming = c.execute("SELECT start_utc, service FROM bookings WHERE tenant_id=? AND caller_phone=? "
+                             "AND status='booked' AND start_utc>? ORDER BY start_utc LIMIT 3",
+                             (tenant_id, phone, now_utc)).fetchall()
+    return {"name": last[0], "last_service": last[1] or "", "upcoming": upcoming}
