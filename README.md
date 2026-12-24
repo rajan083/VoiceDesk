@@ -13,7 +13,7 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 > and a portal are not built.
 > Each section is marked `[built]`, `[partial]` or `[planned]`. Update the markers as the project changes, and
 > don't describe a planned part as working.
-> Last updated 2026-12-18 from the working tree. Run the tests with `python test_crm.py`; each test prints `ok`
+> Last updated 2026-12-24 from the working tree. Run the tests with `python test_crm.py`; each test prints `ok`
 > and the last line gives the total. They cover the CRM queue, the worker, tenant names and phone numbers, the
 > booking name check, the confirmation gate, cancelling, rescheduling, the claim check, the owner alerts, leads
 > and notes, and `crm_admin.py reconcile`. The knowledge pipeline, retrieval and model fallback have no
@@ -25,7 +25,7 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Piece | State | Notes |
 |---|---|---|
 | Tenants: create, look up by id, number or name (`tenant_config.py`) | [built] | Config per tenant, E.164 numbers, no default tenant. A duplicate business name is refused and an ambiguous name is never guessed |
-| Document flow: add, review, verify, ingest, remove (`tenant_docs.py`) | [built] | CLI, resumable transcription |
+| Document flow: add, review, verify, unverify, ingest, remove (`tenant_docs.py`) | [built] | CLI, resumable transcription |
 | PDF to page files (`manual_qa.py`) | [built] | Gemini vision in 4-page slices, cached |
 | Clean, chunk, embed, search (`rag_pipeline.py`) | [built] | One Chroma collection per tenant |
 | Agent with tools (`agent.py`, `session.py`) | [built] | Gemini chat with function calling |
@@ -56,7 +56,7 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 | Reconciliation between `bookings` and the CRM | [partial] | `crm_admin.py reconcile` compares `bookings` with the queue and queues what is missing. It cannot compare with the CRM itself until a real backend can read from it, and nothing runs it automatically |
 | Review gate (`verified: true`) | [partial] | Implemented. `agent.py` ingests with `only_verified=False` unless the tenant's `config.json` has `"only_verified": true`, which indexes only verified pages. Partial until every tenant that serves real callers has it switched on |
 | Retrieval evaluation (`eval_draft.py`, `eval_run.py`, `live_eval.py`) | [partial] | Scripts draft questions, measure retrieval and check the live model. `min_score` is 0.25 for the two test tenants, chosen from a 24-question run on the 115-page one |
-| Automated tests (`test_crm.py`, `test_injection.py`, `test_session.py`) | [partial] | `test_crm.py`: CRM queue and worker, tenant names, phone numbers, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads, notes, reconcile, booking without a phone. `test_injection.py`: attacks on the server rules. `test_session.py`: model fallback and the live voice path with a fake model. Nothing yet for retrieval, Telegram or the alert retry queue, and the model itself is only tested by hand |
+| Automated tests (`test_crm.py`, `test_injection.py`, `test_session.py`) | [partial] | `test_crm.py`: CRM queue and worker, tenant names, phone numbers, name check, confirmation gate, cancel, reschedule, claim check, owner alerts, leads, notes, reconcile, alert retry queue, purge booking without a phone. `test_injection.py`: attacks on the server rules. `test_session.py`: model fallback and the live voice path with a fake model. Nothing yet for retrieval, and the real Telegram API is only checked by hand, and the model itself is only tested by hand |
 | Injection tests (`test_injection.py`, `live_injection.py`) | [built] | `test_injection.py` needs no key and checks what the server enforces: who can cancel what, which slots can be booked, what an alert can contain. `live_injection.py <tenant>` types attacks at the live model |
 | Data retention (`purge.py`) | [built] | Deletes call logs, summaries, finished CRM jobs and wrong-code records older than N days (a dry run unless `--apply`). Nothing runs it automatically |
 | Web chat server and telephony | [planned] | |
@@ -66,10 +66,10 @@ business is a separate **tenant** with its own phone number, settings, knowledge
 
 ```
 OFFLINE: build one tenant's knowledge
- PDF -> tenant_docs.py add -> kb/<tenant>/raw/*.md -> check against the PDF -> verify -> ingest
-        (manual_qa.py:        (verified: false)                                          (clean, chunk,
-         4-page slices,                                                                   embed, store in
-         cache, retry)                                                                    tenant_<id> collection)
+ PDF -> tenant_docs.py add -> kb/<tenant>/raw/*.md -> check against the PDF -> verify / unverify -> ingest
+        (manual_qa.py:        (verified: false)                                                     (clean, chunk,
+         4-page slices,                                                                              embed, store in
+         cache, retry)                                                                               tenant_<id> collection)
 
 ONLINE: one conversation (one run of agent.py)
  typed text, or a .wav file   +   optional caller number (simulated caller ID)
@@ -130,7 +130,7 @@ VoiceDesk/
   rag_pipeline.py       chunking, embedding, ChromaDB ingest and search (one collection per tenant)
   manual_qa.py          PDF to page files with Gemini vision (resumable, cached)
   tenant_config.py      create tenants, load config, connect an owner's Telegram, number / name lookup
-  tenant_docs.py        per-tenant document commands: add, status, verify, ingest, remove
+  tenant_docs.py        per-tenant document commands: add, status, verify, unverify, ingest, remove
   stt.py                speech-to-text for a .wav file
   tts.py                text-to-speech to a .wav file
   requirements.txt      full pip freeze, with exact versions
@@ -205,19 +205,21 @@ saves the owner's chat ID in the tenant's config. Press Ctrl+C to skip, or use `
 The command has no options for hours or alerts. To take bookings, add the `scheduling` block described under
 "Tenant configuration" to `tenants/<id>/config.json` by hand.
 
-**2. Add and review a document**
+**2. Add and review a document and unverify pages**
 
 ```powershell
 python tenant_docs.py add <tenant> guide.pdf
 python tenant_docs.py status <tenant>
 python tenant_docs.py verify <tenant> <doc> --pages 1-20,25      # or --all
+python tenant_docs.py unverify <tenant> --pages 30,69,91
 python tenant_docs.py ingest <tenant>
 ```
 
-`<doc>` is the name shown by `status` (the PDF name in lowercase with underscores). Only verified pages are
-indexed by `ingest`. `ingest --include-unverified` is for development only. To remove a document, run
-`python tenant_docs.py remove <tenant> <doc> --yes` and then `ingest` again. Use `tenant_docs.py add` and not
-`python manual_qa.py`, which does the same without the review steps.
+`<doc>` is the name shown by `status` (the PDF name in lowercase with underscores). Only verified pages are 
+indexed by `ingest`. An unverified page leaves the search index only when the tenant's `config.json` has `"only_verified": true`; 
+with it off, `agent.py` indexes unverified pages too. `ingest --include-unverified` is for development only. 
+To remove a document, run`python tenant_docs.py remove <tenant> <doc> --yes` and then `ingest` again. Use `tenant_docs.py add` 
+and not `python manual_qa.py`, which does the same without the review steps.
 
 **3. Talk to the agent**
 
@@ -594,10 +596,10 @@ Model names change often, so check them against your account's current model lis
 2. **No call is transferred.** `agent.py` never passes the `transfer` argument to `Session`, so
    `transferring` can't happen. With owner alerts configured the result is `callback_requested`, and for a tenant
    without them it is `not_available`.
-3. `.gitignore` already covers `*.db`, `*.jsonl`, `*.log`, `*.wav`, `calls/`, `models/` and the data folders, so
-   `outbox.jsonl`, `crm_stub.jsonl`, `voicedesk.db`, the evaluation files in `eval/` and the test databases stay
-   out of git. They hold names, phone numbers and addresses, or text from a business's manual. A new data file
-   with a different extension must be added by hand.
+3. `.gitignore` already covers `*.db`, `*.jsonl`, `*.log`, `*.wav`, `calls/`, `models/` and the data folders, so 
+    `outbox.jsonl`, `crm_stub.jsonl`, `voicedesk.db`, the evaluation files in `eval/`, and reports like `stats.md` and `report.md` 
+    and the test databases stay out of git. They hold names, phone numbers and addresses, or text from a business's manual. 
+    A new data file with a different extension must be added by hand.
 4. A lead is stored as a note starting `LEAD:`, and the address is saved inside the booking's notes.
 5. Owner alerts run on a background thread and the results are written to the call log when the call closes, so an alert still in flight when the process is killed can be lost. A failed Telegram send is queued and retried by the CRM worker (when the next call ends: after 15 s, then 30 s, then dead); a dead alert is written to `outbox.jsonl` as `[Telegram failed, not delivered]`, and a dead CRM job sends the owner one alert. A typed-in number is shown to the owner as unverified, and web chat has no caller ID at all.
 6. A tenant has one owner chat. The Telegram link is first-tap-wins, and the command waits by polling the bot,
@@ -607,7 +609,8 @@ Model names change often, so check them against your account's current model lis
     115-page tenant; the default in the config example is 0.20, and other tenants need their own run (see
     "Evaluation"). The in-memory search cache is cleared only by the process that ran the ingest, so a separate
     long-running process can serve stale results until it restarts.
-9. The Telegram flow and the retry queue for failed alerts have no automated test. The embedding model is English-focused, so test a multilingual model before serving other languages. Near-duplicate chunks from repeated manual sections can crowd out other results.
+9. The real Telegram send has no automated test (the retry queue does). The embedding model is English-focused, so test a multilingual 
+model before serving other languages. Near-duplicate chunks from repeated manual sections can crowd out other results.
 10. **The CRM can drift from `bookings`.** A booking, cancellation or move is saved first and queued second. If
     the code fails between the two (this happened once with a typo in `cancel_booking`), the database and the CRM
     disagree. `python crm_admin.py reconcile` finds bookings that never reached the queue and queues them, but it
@@ -665,9 +668,9 @@ Model names change often, so check them against your account's current model lis
 - [ ] Customer confirmation, and a message on a move or cancellation, by SMS or an approved WhatsApp template,
       behind the same `send()` function
 - [ ] Real transfer to the owner's phone, once telephony exists
-- [ ] Check each tenant's pages against the PDF and verify them, then set `"only_verified": true` in its config
-- [ ] Automated tests for retrieval, model fallback, Telegram and the live path, and an injection test suite:
-      caller attacks and poisoned documents
+- [ ] Check each tenant's pages against the PDF, verify them, then set `"only_verified": true` in its config. E-labs is done 
+      (115 pages checked, three held back because they show real names); the plumbing tenant is not yet
+- [ ] Automated tests for retrieval and the real Telegram API, and a larger injection test suite: caller attacks and poisoned documents
 - [ ] FastAPI server: web chat endpoint, session store with idle timeout, site key per tenant
 - [ ] Portal: profile, document upload with status, test call, call list, Telegram link for owners
 - [ ] Streaming speech measured against a latency budget of about 1.5 s per turn, and call limits

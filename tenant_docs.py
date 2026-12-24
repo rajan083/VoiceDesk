@@ -4,6 +4,7 @@ Flow for a manual (run from the VoiceDesk folder, after tenant_config.py created
     python tenant_docs.py add    <tenant> <file.pdf>                 validate, copy, transcribe to kb/<tenant>/raw/
     python tenant_docs.py status <tenant>                            what is transcribed, reviewed, indexed
     python tenant_docs.py verify <tenant> <doc> --pages 1-20,25      mark pages you have checked against the PDF
+    python tenant_docs.py unverify <tenant> <doc> --pages 31,60,91   take pages back out of the verified set
     python tenant_docs.py ingest <tenant>                            index verified pages only
     python tenant_docs.py remove <tenant> <doc> --yes                delete a document's pages and its PDF
 
@@ -144,6 +145,24 @@ def verify(tenant, doc, pages_spec, all_pages):
             changed += 1
     print(f"marked {changed} pages verified")
 
+def unverify(tenant, doc, pages_spec):
+    pages= _pages(tenant).get(doc)
+    if not pages:
+        sys.exit(f"no pages of {doc!r}; run status to see the document names")
+    if not pages_spec:
+        sys.exit("give --pages <page numbers>")
+    want= _parse_pages(pages_spec)
+    if want-set(pages):
+        sys.exit(f"no such pages: {_ranges(want-set(pages))}")
+    changed=0
+    for n in sorted(want):
+        meta, body= _read(pages[n])
+        if meta.get("verified") is True:
+            meta["verified"]= False
+            _write(pages[n], meta, body)
+            changed += 1
+    print(f"marked {changed} pages unverified (they leave the index on the next ingest if only_verified is on)")
+
 
 def ingest(tenant, include_unverified):
     tc.load_tenant(tenant)
@@ -174,6 +193,7 @@ if __name__ == "__main__":
     p = sub.add_parser("verify"); p.add_argument("tenant"); p.add_argument("doc"); p.add_argument("--pages"); p.add_argument("--all", action="store_true")
     p = sub.add_parser("ingest"); p.add_argument("tenant"); p.add_argument("--include-unverified", action="store_true")
     p = sub.add_parser("remove"); p.add_argument("tenant"); p.add_argument("doc"); p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("unverify"); p.add_argument("tenant"); p.add_argument("doc"); p.add_argument("--pages")
     a = ap.parse_args()
     t = tc.resolve_tenant(a.tenant)
     if not t:
@@ -183,6 +203,7 @@ if __name__ == "__main__":
         if a.cmd == "add":      add(a.tenant, a.pdf, a.replace)
         elif a.cmd == "status": status(a.tenant)
         elif a.cmd == "verify": verify(a.tenant, a.doc, a.pages, a.all)
+        elif a.cmd == "unverify" : unverify(a.tenant, a.doc, a.pages)
         elif a.cmd == "ingest": ingest(a.tenant, a.include_unverified)
         else:                   remove(a.tenant, a.doc, a.yes)
     except (FileNotFoundError, FileExistsError, ValueError) as e:
