@@ -53,6 +53,13 @@ def working_hours(cfg):
         parts.append(f"{days} {_say_time(window[0])} to {_say_time(window[1])}" if window else f"{days} closed")
     return "; ".join(parts)
 
+def is_open_now(cfg, now):
+    """True or False d=from the tenant's scheduling hour, or None when no hours are set"""
+    hours= (cfg.get("scheduling") or {}).get("hours") or {}
+    if not hours:
+        return None
+    window= hours.get(_DAY_NAMES[now.weekday()][0])
+    return bool(window) and window[0] <= f"{now:%H:%M}"< window[1]
 
 BASE_PROMPT = (
     "You are the phone receptionist for {business}. "
@@ -156,6 +163,8 @@ def _claimed_tools(reply):
             need.append({"cancel_booking", "reschedule_booking"})
         elif w.startswith("resched"):
             need.append({"reschedule_booking"})
+        elif "confirm" in w:
+            need.append(BOOKING_TOOLS | {"my_bookings"})
         else:
             need.append({"book_appointment", "reschedule_booking", "my_bookings"})
     return need
@@ -172,7 +181,7 @@ def _local_iso(start_utc, tz):
 
 def _say_when(start_utc, tz):
     """'Thursday, 17 December at 11 AM' from a stored UTC time."""
-    d= datetime.fromisoformat(start_utc.replace("Z", "+00.00")).astimezone(ZoneInfo(tz))
+    d= datetime.fromisoformat(start_utc.replace("Z", "+00:00")).astimezone(ZoneInfo(tz))
     return f"{d:%A}, {d.day} {d:%B} at {_say_time(d.strftime('%H:%M'))}"
 
 def _safe_name(name):
@@ -526,7 +535,14 @@ class Session:
                            "working hours are, say these hours, for the weekdays and the weekend. They are correct "
                            "even if a document says otherwise. Bookable times can be fewer, because a time must be "
                            "free: only check_availability says which are.")
-                
+            if is_open_now(self.cfg, now):
+                system += " Right now the business is open."
+            else:
+                system += (" Right now the business is CLOSED. Tell the caller once, early, that the business is "
+                            "closed at the moment, then offer to take a message (save_note) or to book the next open "
+                            "time (check_availability). Never promise a callback or say when anyone will respond. "
+                            "The caller can still ask questions and you answer them as usual.")
+            
             if sch.get("ask_address", True):
                 system += (" Also ask for the address where the work is needed and pass it as address."
                            " Do not call save_lead until you have the caller's name, what they need and the"
@@ -670,7 +686,8 @@ LIVE_RULES = (
 )
 
 SPOKEN_CLAIM_RE = re.compile(r"(?<!already )(?<!fully )\b(booked|scheduled|cancel+ed|rescheduled)\b|"
-                             r"book kar di|cancel kar di|reschedule kar di", re.I)
+                             r"book kar di|cancel kar di|reschedule kar di|confirm kar di|"
+                             r"\b(?:is|are|has been|have been|we have|we've|i have|i've)\s+confirmed\b", re.I)
 BOOKING_TOOLS = {"book_appointment", "reschedule_booking", "cancel_booking"}
 _MONTHS = ("January|February|March|April|May|June|July|August|September|October|November|December")
 _DATE_RE = re.compile(rf"\b(?:{_MONTHS})\s+\d{{1,2}}(?:st|nd|rd|th)?\b|"

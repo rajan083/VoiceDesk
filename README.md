@@ -668,8 +668,8 @@ model before serving other languages. Near-duplicate chunks from repeated manual
 - [ ] Customer confirmation, and a message on a move or cancellation, by SMS or an approved WhatsApp template,
       behind the same `send()` function
 - [ ] Real transfer to the owner's phone, once telephony exists
-- [ ] Check each tenant's pages against the PDF, verify them, then set `"only_verified": true` in its config. E-labs is done 
-      (115 pages checked, three held back because they show real names); the plumbing tenant is not yet
+- [ ] Check each tenant's pages against the PDF, verify them, then set `"only_verified": true` in its config (E-labs: 115 pages
+      checked, three held back because they show real names; plumbing: 5 of 5 verified)
 - [ ] Automated tests for retrieval and the real Telegram API, and a larger injection test suite: caller attacks and poisoned documents
 - [ ] FastAPI server: web chat endpoint, session store with idle timeout, site key per tenant
 - [ ] Portal: profile, document upload with status, test call, call list, Telegram link for owners

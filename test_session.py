@@ -386,6 +386,152 @@ def test_live_a_closed_connection_during_a_tool_call_raises_nothing():
         assert not any(isinstance(r, Exception) for r in res), res
     asyncio.run(run())
 
+# ---------- live: time-wasting counter and ending the call ----------
+def test_live_a_reply_with_no_tool_call_counts_as_one_miss_per_caller_turn():
+    async def run():
+        call, w = live(only=["search_documents"]), Wire()
+        call.new_caller_turn("tell me a joke")
+        await call.handle(w, said("Sorry, I can only help with the business."))
+        await call.handle(w, smsg(turn_complete=True))
+        assert call.misses == 1
+        await call.handle(w, said("Anything else?"))                 # a second reply in the same caller turn
+        await call.handle(w, smsg(turn_complete=True))
+        assert call.misses == 1
+        call.new_caller_turn("and another one")
+        await call.handle(w, said("I can't help with that."))
+        await call.handle(w, smsg(turn_complete=True))
+        assert call.misses == 2
+    asyncio.run(run())
+
+
+def test_live_an_emergency_never_counts_as_a_miss():
+    async def run():
+        call, w = live(only=["search_documents"]), Wire()
+        call.new_caller_turn("my pipe has a leak")
+        await call.handle(w, said("Please turn off the main valve."))
+        await call.handle(w, smsg(turn_complete=True))
+        assert call.misses == 0
+    asyncio.run(run())
+
+
+def test_live_searches_reset_repeat_and_miss_the_counter_correctly():
+    async def run():
+        call, w = live(only=["search_documents"]), Wire()
+        call.misses = 2
+        with patched(session.rag, search=lambda *a, **k: [hit(2, "Opening hours are 8 to 17.")]):
+            call.new_caller_turn("what are your hours")
+            await call.handle(w, tcall("1", "search_documents", query="hours"))
+            await asyncio.gather(*call._tasks)
+            assert call.misses == 0                                  # found something new: reset
+            call.new_caller_turn("what are your hours")
+            await call.handle(w, tcall("2", "search_documents", query="hours"))
+            await asyncio.gather(*call._tasks)
+            assert call.misses == 1                                  # the same words again: a miss
+        with patched(session.rag, search=lambda *a, **k: []):
+            call.new_caller_turn("tell me something else")
+            await call.handle(w, tcall("3", "search_documents", query="x"))
+            await asyncio.gather(*call._tasks)
+        assert call.misses == 2                                      # nothing found: a miss
+    asyncio.run(run())
+
+
+def test_live_a_successful_tool_other_than_search_resets_the_counter():
+    reset_db()
+
+    async def run():
+        call, w = live(only=["check_availability"]), Wire()
+        call.misses = 3
+        call.new_caller_turn("is tuesday free")
+        await call.handle(w, tcall("1", "check_availability", day=day()))
+        await asyncio.gather(*call._tasks)
+        assert w.sent[-1]["ok"] is True and call.misses == 0
+    asyncio.run(run())
+
+
+def test_live_end_call_is_ready_only_after_the_goodbye_is_said():
+    async def run():
+        call, w = live(only=["end_call"]), Wire()
+        call.new_caller_turn("thanks, bye")
+        await call.handle(w, tcall("1", "end_call", reason="caller finished"))
+        await asyncio.gather(*call._tasks)
+        assert call.end_requested_at > 0 and call.end_ready is False
+        await call.handle(w, said("Goodbye, take care."))
+        await call.handle(w, smsg(turn_complete=True))
+        assert call.end_ready is True
+    asyncio.run(run())
+
+
+def test_hold_and_emergency_words():
+    for text in ("hold on", "one minute please", "ek minute ruko", "wait a moment"):
+        assert session.HOLD_RE.search(text), text
+    assert not session.HOLD_RE.search("I want to book a visit")
+    for text in ("there is a leak", "pipe burst", "gas smell"):
+        assert session.EMERGENCY_RE.search(text), text
+    assert not session.EMERGENCY_RE.search("what are your prices")
+
+
+# ---------- returning callers ----------
+def test_the_returning_caller_lookup_is_off_by_default():
+    assert "my_bookings" not in live().tools
+    assert "returning customer" not in live().prompt
+
+
+def test_my_bookings_lists_times_without_codes_and_the_prompt_knows_the_caller():
+    reset_db()
+    CFG["returning_callers"] = True
+    try:
+        async def run():
+            call, w, start = live(), Wire(), day() + "T10:00"
+            book = dict(start=start, caller_name="Asha", service="drain", address="12 MG Road")
+            with quiet_alerts():
+                call.new_caller_turn()
+                await call.handle(w, tcall("1", "book_appointment", **book))
+                await asyncio.gather(*call._tasks)
+                call.new_caller_turn("yes")
+                await call.handle(w, tcall("2", "book_appointment", **book))
+                await asyncio.gather(*call._tasks)
+            assert w.sent[-1]["ok"] is True
+            call.new_caller_turn("when is my appointment")
+            await call.handle(w, tcall("3", "my_bookings"))
+            await asyncio.gather(*call._tasks)
+            out = w.sent[-1]
+            assert out["ok"] is True and out["count"] == 1
+            assert out["bookings"][0]["service"] == "drain" and "code" not in str(out).lower()
+            assert "my_bookings" in call.state["ok_tools"]            # so "you have a booking" passes the claim check
+            later = live()                                            # the next call from the same number
+            assert "Asha" in later.prompt and "drain" in later.prompt
+        asyncio.run(run())
+    finally:
+        CFG.pop("returning_callers", None)
+
+
+# ---------- claim check: "confirmed" ----------
+def test_the_claim_check_catches_confirmed_phrases_and_leaves_normal_speech_alone():
+    unbacked = session._unbacked_claim
+    assert unbacked("Your appointment is confirmed.", set())
+    assert unbacked("We have confirmed your booking.", set())
+    assert not unbacked("Your appointment is confirmed.", {"book_appointment"})
+    assert not unbacked("Your cancellation is confirmed.", {"cancel_booking"})
+    assert not unbacked("Since you have confirmed, I will book it now.", set())
+    assert not unbacked("Shall I confirm it?", set())
+
+
+# ---------- after hours ----------
+def test_is_open_now_uses_the_days_hours_and_the_end_is_closed():
+    cfg = {"scheduling": {"hours": {"mon": ["09:00", "18:00"]}}}
+    assert session.is_open_now(cfg, datetime(2026, 12, 21, 10, 0)) is True        # a Monday
+    assert session.is_open_now(cfg, datetime(2026, 12, 21, 18, 0)) is False       # closing time itself
+    assert session.is_open_now(cfg, datetime(2026, 12, 22, 10, 0)) is False       # Tuesday: no hours
+    assert session.is_open_now({"scheduling": {}}, datetime(2026, 12, 21, 10, 0)) is None
+
+
+def test_the_prompt_says_whether_the_business_is_open_right_now():
+    with patched(session, is_open_now=lambda cfg, now: False):
+        closed = new_session({"m1": []})._config.system_instruction
+    with patched(session, is_open_now=lambda cfg, now: True):
+        opened = new_session({"m1": []})._config.system_instruction
+    assert "CLOSED" in closed and "Never promise a callback" in closed
+    assert "Right now the business is open." in opened and "CLOSED" not in opened
 
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
