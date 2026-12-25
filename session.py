@@ -679,7 +679,7 @@ LIVE_RULES = (
     "words seem to be in one. If you cannot clearly make out what was said, if it sounds like background noise "
     "or other people talking, or if it is in a language you may not use, do not guess and do not answer it: "
     "say once, in English, \"Sorry, I didn't catch that. Could you say it again?\" and wait. "
-    "When the caller clearly says they are finished (goodbye, that's all, thanks bye, bas itna hi, dhanyavaad) or "
+    "When the caller clearly says they are finished (goodbye, that's all, thanks bye, bas itna hi, shukriya, dhanyavaad) or "
     "asks you to hang up, say a one-sentence goodbye and call end_call. Never call end_call while the caller "
     "still wants something. "
     "Reply in one or two short sentences."
